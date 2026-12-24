@@ -82,6 +82,22 @@ dpkg-deb --build --root-owner-group "$package_root" \
     "$release_dir/${package_name}_0.2.0~preview1_amd64.deb"
 tar -C "$release_dir" -czf "$release_dir/${portable_name}.tar.gz" "$portable_name"
 
+binary="$repo_root/platform/linux/aegis-fanotify-guard"
+readelf -h "$binary" | grep -Eq 'Type:[[:space:]]+DYN'
+readelf -l "$binary" | grep -q 'GNU_RELRO'
+readelf -l "$binary" | grep 'GNU_STACK' | grep -qv 'RWE'
+readelf -d "$binary" | grep -Eq 'BIND_NOW|FLAGS_1.*NOW'
+if nm "$binary" 2>/dev/null | grep -q .; then
+    echo 'В Release-файле остались таблицы символов.' >&2
+    exit 1
+fi
+
+mkdir -p "$package_root/check-deb" "$package_root/check-tar"
+dpkg-deb --extract "$release_dir/${package_name}_0.2.0~preview1_amd64.deb" "$package_root/check-deb"
+"$package_root/check-deb/usr/local/sbin/aegis-fanotify-guard" --self-test
+tar -xzf "$release_dir/${portable_name}.tar.gz" -C "$package_root/check-tar"
+"$package_root/check-tar/$portable_name/aegis-fanotify-guard" --self-test
+
 (
     cd "$release_dir"
     for artifact in \

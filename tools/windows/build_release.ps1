@@ -8,16 +8,18 @@ $cmake = $cmakeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Obj
 $qtRoot = if ($env:AEGIS_QT_ROOT) { $env:AEGIS_QT_ROOT } else { 'C:\Qt\6.12.1\mingw_64' }
 $mingwRoot = if ($env:AEGIS_MINGW_ROOT) { $env:AEGIS_MINGW_ROOT } else { 'C:\Qt\Tools\mingw1510_64' }
 $ninja = if ($env:AEGIS_NINJA) { $env:AEGIS_NINJA } else { 'C:\Qt\Tools\Ninja\ninja.exe' }
+$objdump = Join-Path $mingwRoot 'bin\objdump.exe'
+$nm = Join-Path $mingwRoot 'bin\nm.exe'
 $buildDir = Join-Path $repoRoot 'out\build\qt-mingw-release-native'
 $releaseDir = Join-Path $repoRoot 'release'
 $stageDir = Join-Path $releaseDir 'Aegis-Windows-0.2.0-preview'
 $windeployqt = Join-Path $qtRoot 'bin\windeployqt.exe'
 
 if (-not $cmake) { throw 'CMake не найден. Установи CMake или Visual Studio CMake tools.' }
-foreach ($required in @((Join-Path $mingwRoot 'bin\gcc.exe'), (Join-Path $mingwRoot 'bin\g++.exe'), $ninja, $windeployqt)) {
+foreach ($required in @((Join-Path $mingwRoot 'bin\gcc.exe'), (Join-Path $mingwRoot 'bin\g++.exe'), $ninja, $windeployqt, $objdump, $nm)) {
     if (-not (Test-Path $required)) { throw "Не найден инструмент сборки: $required" }
 }
-$env:PATH = (Join-Path $mingwRoot 'bin') + ';' + (Split-Path $ninja) + ';' + $env:PATH
+$env:PATH = (Join-Path $qtRoot 'bin') + ';' + (Join-Path $mingwRoot 'bin') + ';' + (Split-Path $ninja) + ';' + $env:PATH
 
 & $cmake -S $repoRoot -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=Release `
     "-DCMAKE_C_COMPILER=$(Join-Path $mingwRoot 'bin\gcc.exe')" `
@@ -26,6 +28,8 @@ $env:PATH = (Join-Path $mingwRoot 'bin') + ';' + (Split-Path $ninja) + ';' + $en
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $cmake --build $buildDir --target aegis aegis_cli
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $buildDir 'aegis_cli.exe') scan (Join-Path $repoRoot 'README.md')
+if ($LASTEXITCODE -ne 0) { throw 'Проверочный запуск aegis_cli завершился ошибкой.' }
 
 $resolvedReleaseDir = [System.IO.Path]::GetFullPath($releaseDir).TrimEnd('\') + '\'
 $resolvedStageDir = [System.IO.Path]::GetFullPath($stageDir)
@@ -43,6 +47,13 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 & $windeployqt --release --no-translations --compiler-runtime --dir $stageDir (Join-Path $buildDir 'aegis.exe')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item (Join-Path $buildDir 'aegis.exe') (Join-Path $stageDir 'Aegis.exe') -Force
+$peInformation = & $objdump -p (Join-Path $stageDir 'Aegis.exe')
+$peText = $peInformation -join [System.Environment]::NewLine
+if ($LASTEXITCODE -ne 0 -or $peText -notmatch 'DYNAMIC_BASE' -or $peText -notmatch 'NX_COMPAT') {
+    throw 'PE-файл не содержит ожидаемые флаги ASLR и NX.'
+}
+$symbolTable = & $nm (Join-Path $stageDir 'Aegis.exe') 2>$null
+if ($symbolTable) { throw 'В Release EXE остались таблицы символов.' }
 foreach ($directory in @('engine', 'signatures', 'icons')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir $directory) | Out-Null
     Copy-Item (Join-Path $buildDir "$directory\*") (Join-Path $stageDir $directory) -Recurse -Force
