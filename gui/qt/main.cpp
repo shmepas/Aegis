@@ -58,7 +58,12 @@ QString app_file(const QString& relative)
 
 std::filesystem::path fs_path(const QString& path)
 {
-    return std::filesystem::path(path.toStdU16String());
+#ifdef Q_OS_WIN
+    return std::filesystem::path(path.toStdWString());
+#else
+    const QByteArray utf8 = path.toUtf8();
+    return std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+#endif
 }
 
 QString human_size(quint64 bytes)
@@ -598,10 +603,25 @@ private:
     void start_full_scan()
     {
         std::vector<std::filesystem::path> roots;
+        QSet<QString> seen;
         for (const QStorageInfo& volume : QStorageInfo::mountedVolumes()) {
-            if (!volume.isValid() || !volume.isReady() || volume.isReadOnly()) continue;
-            const QString root = volume.rootPath();
-            if (root.size() == 3 && root.at(1) == QLatin1Char(':')) roots.push_back(fs_path(root));
+            if (!volume.isValid() || !volume.isReady()) continue;
+            const QString root = QDir::cleanPath(volume.rootPath());
+            if (root.size() != 3 || root.at(1) != QLatin1Char(':')) continue;
+
+            const QString key = root.toCaseFolded();
+            if (seen.contains(key)) continue;
+            std::error_code ec;
+            const auto native_root = fs_path(root);
+            const auto status = std::filesystem::status(native_root, ec);
+            if (ec || status.type() != std::filesystem::file_type::directory) continue;
+
+            seen.insert(key);
+            roots.push_back(native_root);
+        }
+        if (roots.empty()) {
+            QMessageBox::warning(this, "Полная проверка", "Не удалось найти готовые локальные диски для проверки.");
+            return;
         }
         start_scan(std::move(roots), "Полная проверка");
     }

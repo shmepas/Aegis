@@ -17,6 +17,7 @@ OutputBaseFilename=Aegis-Setup-{#AppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\assets\icons\aegis.ico
 PrivilegesRequired=admin
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#AppExeName}
@@ -29,8 +30,8 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 Source: "{#AppStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Aegis"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\Aegis"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{group}\Aegis"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icons\aegis.ico"
+Name: "{autodesktop}\Aegis"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icons\aegis.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Запустить Aegis"; Flags: postinstall nowait skipifsilent
