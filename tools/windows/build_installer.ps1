@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $script = Join-Path $repoRoot 'installer\windows\Aegis.iss'
-$stage = Join-Path $repoRoot 'release\Aegis-Windows-0.2.0-preview\Aegis.exe'
+$stage = Join-Path $repoRoot 'release\Aegis-Windows-0.2.2-preview\Aegis.exe'
 $compilerCandidates = @(
     'C:\Program Files\Inno Setup 7\ISCC.exe',
     'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'

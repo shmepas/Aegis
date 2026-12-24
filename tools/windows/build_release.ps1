@@ -12,7 +12,7 @@ $objdump = Join-Path $mingwRoot 'bin\objdump.exe'
 $nm = Join-Path $mingwRoot 'bin\nm.exe'
 $buildDir = Join-Path $repoRoot 'out\build\qt-mingw-release-native'
 $releaseDir = Join-Path $repoRoot 'release'
-$stageDir = Join-Path $releaseDir 'Aegis-Windows-0.2.0-preview'
+$stageDir = Join-Path $releaseDir 'Aegis-Windows-0.2.2-preview'
 $windeployqt = Join-Path $qtRoot 'bin\windeployqt.exe'
 
 if (-not $cmake) { throw 'CMake не найден. Установи CMake или Visual Studio CMake tools.' }
@@ -55,8 +55,20 @@ if ($LASTEXITCODE -ne 0 -or $peText -notmatch 'DYNAMIC_BASE' -or $peText -notmat
 $symbolTable = & $nm (Join-Path $stageDir 'Aegis.exe') 2>$null
 if ($symbolTable) { throw 'В Release EXE остались таблицы символов.' }
 foreach ($directory in @('engine', 'signatures', 'icons')) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageDir $directory) | Out-Null
-    Copy-Item (Join-Path $buildDir "$directory\*") (Join-Path $stageDir $directory) -Recurse -Force
+    $sourceDirectory = Join-Path $buildDir $directory
+    $destinationDirectory = Join-Path $stageDir $directory
+    New-Item -ItemType Directory -Force -Path $destinationDirectory | Out-Null
+    Get-ChildItem -LiteralPath $sourceDirectory -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $destinationDirectory -Recurse -Force
+    }
+}
+$requiredSignatureFile = Join-Path $stageDir 'signatures\sha256.txt'
+$requiredRulesFile = Join-Path $stageDir 'engine\rules.yarc'
+if (-not (Test-Path -LiteralPath $requiredSignatureFile -PathType Leaf)) {
+    throw "В пакет не попала база сигнатур: $requiredSignatureFile"
+}
+if (-not (Test-Path -LiteralPath $requiredRulesFile -PathType Leaf)) {
+    throw "В пакет не попали правила YARA: $requiredRulesFile"
 }
 Copy-Item (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE') $stageDir -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'docs') | Out-Null
@@ -65,11 +77,11 @@ Copy-Item (Join-Path $repoRoot 'docs\architecture\ЛИЦЕНЗИЯ.md') (Join-Pa
 & (Join-Path $repoRoot 'tools\windows\build_installer.ps1')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$portableArchive = Join-Path $releaseDir 'Aegis-Windows-amd64-0.2.0-preview.zip'
+$portableArchive = Join-Path $releaseDir 'Aegis-Windows-amd64-0.2.2-preview.zip'
 Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $portableArchive -CompressionLevel Optimal -Force
 $artifacts = @(
-    'Aegis-Setup-0.2.0-preview.exe',
-    'Aegis-Windows-amd64-0.2.0-preview.zip',
+    'Aegis-Setup-0.2.2-preview.exe',
+    'Aegis-Windows-amd64-0.2.2-preview.zip',
     'aegis-fanotify-guard_0.2.0~preview1_amd64.deb',
     'Aegis-Linux-amd64-0.2.0-preview.tar.gz'
 )
