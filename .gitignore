@@ -1,0 +1,11 @@
+/.vs/
+/CMakeUserPresets.json
+/out/
+/release/
+/work/
+**/out/
+*.obj
+*.pdb
+*.ilk
+*.idb
+/platform/linux/aegis-fanotify-guard

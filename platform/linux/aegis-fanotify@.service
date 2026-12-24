@@ -1,0 +1,21 @@
+[Unit]
+Description=Aegis file access guard for %I
+After=local-fs.target
+Before=multi-user.target
+ConditionPathIsDirectory=%I
+ConditionPathExists=/var/lib/aegis/sha256.txt
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/aegis-fanotify-guard %I /var/lib/aegis/sha256.txt
+Restart=on-failure
+RestartSec=2
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/aegis/sha256.txt
+
+[Install]
+WantedBy=multi-user.target

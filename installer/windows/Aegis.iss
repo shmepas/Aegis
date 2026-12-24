@@ -1,0 +1,37 @@
+#define AppName "Aegis"
+#define AppVersion "0.2.0-preview"
+#define AppPublisher "Aegis Project"
+#define AppExeName "Aegis.exe"
+#define AppStageDir "..\..\release\Aegis-UIRefresh-v3"
+
+[Setup]
+AppId={{5F167D04-D2AA-4FC7-A7CD-1FC633A9AD12}
+AppName={#AppName} — предварительная версия
+AppVersion={#AppVersion}
+AppPublisher={#AppPublisher}
+DefaultDirName={autopf}\Aegis
+DefaultGroupName=Aegis
+DisableProgramGroupPage=no
+OutputDir=..\..\release
+OutputBaseFilename=Aegis-Setup-{#AppVersion}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=admin
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\{#AppExeName}
+SetupLogging=yes
+
+[Tasks]
+Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки:"; Flags: unchecked
+
+[Files]
+Source: "{#AppStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\Aegis"; Filename: "{app}\{#AppExeName}"
+Name: "{autodesktop}\Aegis"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#AppExeName}"; Description: "Запустить Aegis"; Flags: postinstall nowait skipifsilent
+
