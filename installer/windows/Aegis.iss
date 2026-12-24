@@ -2,7 +2,7 @@
 #define AppVersion "0.2.0-preview"
 #define AppPublisher "Aegis Project"
 #define AppExeName "Aegis.exe"
-#define AppStageDir "..\..\release\Aegis-UIRefresh-v3"
+#define AppStageDir "..\..\release\Aegis-Windows-0.2.0-preview"
 
 [Setup]
 AppId={{5F167D04-D2AA-4FC7-A7CD-1FC633A9AD12}

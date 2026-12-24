@@ -1,0 +1,72 @@
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$cmakeCandidates = @(
+    (Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1),
+    'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+)
+$cmake = $cmakeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+$qtRoot = if ($env:AEGIS_QT_ROOT) { $env:AEGIS_QT_ROOT } else { 'C:\Qt\6.12.1\mingw_64' }
+$mingwRoot = if ($env:AEGIS_MINGW_ROOT) { $env:AEGIS_MINGW_ROOT } else { 'C:\Qt\Tools\mingw1510_64' }
+$ninja = if ($env:AEGIS_NINJA) { $env:AEGIS_NINJA } else { 'C:\Qt\Tools\Ninja\ninja.exe' }
+$buildDir = Join-Path $repoRoot 'out\build\qt-mingw-release-native'
+$releaseDir = Join-Path $repoRoot 'release'
+$stageDir = Join-Path $releaseDir 'Aegis-Windows-0.2.0-preview'
+$windeployqt = Join-Path $qtRoot 'bin\windeployqt.exe'
+
+if (-not $cmake) { throw 'CMake не найден. Установи CMake или Visual Studio CMake tools.' }
+foreach ($required in @((Join-Path $mingwRoot 'bin\gcc.exe'), (Join-Path $mingwRoot 'bin\g++.exe'), $ninja, $windeployqt)) {
+    if (-not (Test-Path $required)) { throw "Не найден инструмент сборки: $required" }
+}
+$env:PATH = (Join-Path $mingwRoot 'bin') + ';' + (Split-Path $ninja) + ';' + $env:PATH
+
+& $cmake -S $repoRoot -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=Release `
+    "-DCMAKE_C_COMPILER=$(Join-Path $mingwRoot 'bin\gcc.exe')" `
+    "-DCMAKE_CXX_COMPILER=$(Join-Path $mingwRoot 'bin\g++.exe')" `
+    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$qtRoot"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $cmake --build $buildDir --target aegis aegis_cli
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$resolvedReleaseDir = [System.IO.Path]::GetFullPath($releaseDir).TrimEnd('\') + '\'
+$resolvedStageDir = [System.IO.Path]::GetFullPath($stageDir)
+if (-not $resolvedStageDir.StartsWith($resolvedReleaseDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Каталог сборки оказался за пределами release/: $resolvedStageDir"
+}
+if (Test-Path -LiteralPath $stageDir) {
+    $stageItem = Get-Item -LiteralPath $stageDir -Force
+    if ($stageItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Каталог сборки не должен быть ссылкой: $resolvedStageDir"
+    }
+    Remove-Item -LiteralPath $stageDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+& $windeployqt --release --no-translations --compiler-runtime --dir $stageDir (Join-Path $buildDir 'aegis.exe')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Copy-Item (Join-Path $buildDir 'aegis.exe') (Join-Path $stageDir 'Aegis.exe') -Force
+foreach ($directory in @('engine', 'signatures', 'icons')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageDir $directory) | Out-Null
+    Copy-Item (Join-Path $buildDir "$directory\*") (Join-Path $stageDir $directory) -Recurse -Force
+}
+Copy-Item (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE') $stageDir -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'docs') | Out-Null
+Copy-Item (Join-Path $repoRoot 'docs\architecture\ЛИЦЕНЗИЯ.md') (Join-Path $stageDir 'docs\ЛИЦЕНЗИЯ.md') -Force
+
+& (Join-Path $repoRoot 'tools\windows\build_installer.ps1')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$portableArchive = Join-Path $releaseDir 'Aegis-Windows-amd64-0.2.0-preview.zip'
+Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $portableArchive -CompressionLevel Optimal -Force
+$artifacts = @(
+    'Aegis-Setup-0.2.0-preview.exe',
+    'Aegis-Windows-amd64-0.2.0-preview.zip',
+    'aegis-fanotify-guard_0.2.0~preview1_amd64.deb',
+    'Aegis-Linux-amd64-0.2.0-preview.tar.gz'
+)
+$hashLines = foreach ($artifact in $artifacts) {
+    $artifactPath = Join-Path $releaseDir $artifact
+    if (Test-Path -LiteralPath $artifactPath) {
+        $hash = Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256
+        '{0}  {1}' -f $hash.Hash, $artifact
+    }
+}
+Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Value $hashLines -Encoding ascii

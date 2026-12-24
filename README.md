@@ -55,13 +55,13 @@ cmake --build --preset qt-mingw-debug
 
 ## Windows-установщик
 
-После сборки GUI и развёртывания Qt компилируется Inno Setup:
+Release-сборка GUI, развёртывание Qt и компиляция Inno Setup выполняются одной командой:
 
 ```powershell
-.\tools\windows\build_installer.ps1
+.\tools\windows\build_release.ps1
 ```
 
-Установщик ставит GUI-приложение, создаёт пункт в меню «Пуск» и предлагает создать ярлык на рабочем столе. Текущий установщик не включает неподписанный minifilter и службу драйвера.
+Скрипт формирует переносимую папку `release/Aegis-Windows-0.2.0-preview` и установщик `release/Aegis-Setup-0.2.0-preview.exe`. Установщик ставит GUI-приложение, создаёт пункт в меню «Пуск» и предлагает создать ярлык на рабочем столе. Он не включает неподписанный minifilter и службу драйвера.
 
 ## Сборка Linux-модуля
 
@@ -79,4 +79,12 @@ sudo platform/linux/aegis-fanotify-guard /путь/к/mount detection/signatures
 ```
 
 Шаблон `platform/linux/aegis-fanotify@.service` рассчитан на запуск после монтирования файловых систем. Он не устанавливался в WSL.
+
+Для упаковки Linux amd64 в `.deb` и переносимый `.tar.gz` запусти в Ubuntu:
+
+```sh
+bash tools/linux/package_release.sh
+```
+
+Пакет `.deb` устанавливает демон, локальную базу и шаблон systemd, но не включает службу автоматически: сначала выбери точку монтирования и проверь работу в отдельной VM.
 
