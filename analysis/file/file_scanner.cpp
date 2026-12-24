@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QString>
 #include <QFileInfo>
+#include <QDirIterator>
 
 #include <array>
 #include <algorithm>
@@ -24,6 +25,15 @@ QString path_text(const std::filesystem::path& path)
     return QString::fromStdU16String(path.u16string());
 }
 
+std::filesystem::path fs_path(const QString& path)
+{
+#ifdef Q_OS_WIN
+    return std::filesystem::path(path.toStdWString());
+#else
+    const QByteArray utf8 = path.toUtf8();
+    return std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+#endif
+}
 void add_error(ScanSummary& summary,
                const std::filesystem::path& path,
                const std::string& message)
@@ -236,47 +246,38 @@ ScanSummary scan_paths(const std::vector<std::filesystem::path>& roots,
             combined.time_limit_reached = true;
             break;
         }
-        std::error_code ec;
-        const auto root_status = std::filesystem::status(root, ec);
-        if (ec) {
-            add_error(combined, root, ec.message());
-            continue;
-        }
+        const QString root_text = path_text(root);
+        const QFileInfo root_info(root_text);
         auto add_file = [&](const std::filesystem::path& path) {
             const QString key = QDir::cleanPath(path_text(path)).toCaseFolded();
             if (seen_paths.contains(key)) return;
             seen_paths.insert(key);
             files.push_back(path);
         };
-        if (root_status.type() == std::filesystem::file_type::regular) {
+        if (!root_info.exists()) {
+            add_error(combined, root, "Путь не найден или недоступен.");
+            continue;
+        }
+        if (root_info.isFile()) {
             add_file(root);
             continue;
         }
-        if (root_status.type() != std::filesystem::file_type::directory) {
+        if (!root_info.isDir()) {
             add_error(combined, root, "Путь не указывает на обычный файл или каталог.");
             continue;
         }
-        std::filesystem::recursive_directory_iterator iterator(
-            root, std::filesystem::directory_options::skip_permission_denied, ec);
-        const std::filesystem::recursive_directory_iterator end;
-        if (ec) {
-            add_error(combined, root, ec.message());
-            continue;
-        }
-        while (iterator != end) {
+
+        QDirIterator iterator(root_text,
+            QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+            QDirIterator::Subdirectories);
+        while (iterator.hasNext()) {
             if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
                 combined.time_limit_reached = true;
                 break;
             }
-            const auto path = iterator->path();
-            std::error_code type_error;
-            if (iterator->is_regular_file(type_error)) add_file(path);
-            else if (type_error) add_error(combined, path, type_error.message());
-            iterator.increment(ec);
-            if (ec) {
-                add_error(combined, path, ec.message());
-                break;
-            }
+            const QString entry = iterator.next();
+            const QFileInfo entry_info = iterator.fileInfo();
+            if (entry_info.isFile() && !entry_info.isSymLink()) add_file(fs_path(entry));
         }
         if (combined.time_limit_reached) break;
     }

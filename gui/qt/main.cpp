@@ -453,9 +453,18 @@ private:
         quarantine_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
         quarantine_table_->setColumnHidden(3, true);
         layout->addWidget(quarantine_table_, 1);
+        auto* actions = new QHBoxLayout;
+        auto* add_file = new QPushButton("Добавить файл в карантин…", page);
         auto* restore = new QPushButton("Восстановить выбранный файл", page);
-        layout->addWidget(restore, 0, Qt::AlignRight);
+        auto* remove = new QPushButton("Удалить из карантина", page);
+        actions->addWidget(add_file);
+        actions->addStretch();
+        actions->addWidget(restore);
+        actions->addWidget(remove);
+        layout->addLayout(actions);
+        connect(add_file, &QPushButton::clicked, this, [this] { quarantine_file(); });
         connect(restore, &QPushButton::clicked, this, [this] { restore_selected(); });
+        connect(remove, &QPushButton::clicked, this, [this] { remove_quarantined(); });
         return page;
     }
 
@@ -611,13 +620,11 @@ private:
 
             const QString key = root.toCaseFolded();
             if (seen.contains(key)) continue;
-            std::error_code ec;
-            const auto native_root = fs_path(root);
-            const auto status = std::filesystem::status(native_root, ec);
-            if (ec || status.type() != std::filesystem::file_type::directory) continue;
+            const QFileInfo root_info(root);
+            if (!root_info.exists() || !root_info.isDir()) continue;
 
             seen.insert(key);
-            roots.push_back(native_root);
+            roots.push_back(fs_path(root));
         }
         if (roots.empty()) {
             QMessageBox::warning(this, "Полная проверка", "Не удалось найти готовые локальные диски для проверки.");
@@ -760,7 +767,10 @@ private:
             start_next_monitor_scan();
         }
         if (summary.files.empty() && !summary.errors.empty()) {
-            QMessageBox::warning(this, "Проверка завершилась с ошибками", QString::fromStdString(summary.errors.front().message));
+            const auto& first_error = summary.errors.front();
+            QString details = QString::fromStdString(first_error.message);
+            if (!first_error.path.empty()) details = QString::fromStdU16String(first_error.path.u16string()) + "\n" + details;
+            QMessageBox::warning(this, "Проверка завершилась с ошибками", details);
         }
     }
 
@@ -938,6 +948,40 @@ private:
             quarantine_table_->setItem(row, 3, new QTableWidgetItem(item.id));
         }
         if (!error.isEmpty()) statusBar()->showMessage(error, 6000);
+    }
+
+    void quarantine_file()
+    {
+        const QString path = QFileDialog::getOpenFileName(this, "Выбери файл для карантина");
+        if (path.isEmpty()) return;
+        if (QMessageBox::question(this, "Поместить файл в карантин?",
+            "Файл будет перемещён из исходной папки. Продолжить?") != QMessageBox::Yes) return;
+
+        QString error;
+        if (!quarantine_.quarantine(path, {}, nullptr, &error)) {
+            QMessageBox::critical(this, "Не удалось поместить файл в карантин", error);
+            return;
+        }
+        refresh_quarantine();
+        QMessageBox::information(this, "Готово", "Файл перемещён в карантин.");
+    }
+
+    void remove_quarantined()
+    {
+        const int row = quarantine_table_->currentRow();
+        if (row < 0 || !quarantine_table_->item(row, 3)) {
+            QMessageBox::information(this, "Выбери запись", "Сначала выбери файл в карантине.");
+            return;
+        }
+        if (QMessageBox::question(this, "Удалить файл из карантина?",
+            "Файл будет удалён с диска без возможности восстановления. Продолжить?") != QMessageBox::Yes) return;
+
+        QString error;
+        if (!quarantine_.remove(quarantine_table_->item(row, 3)->text(), &error)) {
+            QMessageBox::critical(this, "Не удалось удалить файл из карантина", error);
+            return;
+        }
+        refresh_quarantine();
     }
 
     void restore_selected()

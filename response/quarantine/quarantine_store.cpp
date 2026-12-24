@@ -155,6 +155,55 @@ bool QuarantineStore::quarantine(const QString& source, const QString& sha256,
     return true;
 }
 
+bool QuarantineStore::remove(const QString& id, QString* error)
+{
+    const QUuid parsed_id(id);
+    if (parsed_id.isNull()) {
+        if (error) *error = "Идентификатор записи карантина некорректен.";
+        return false;
+    }
+
+    const QString metadata_name = metadata_path(id);
+    QFile metadata_file(metadata_name);
+    if (!metadata_file.open(QIODevice::ReadOnly)) {
+        if (error) *error = "Запись карантина не найдена или недоступна.";
+        return false;
+    }
+    const QByteArray metadata_bytes = metadata_file.readAll();
+    const QJsonDocument document = QJsonDocument::fromJson(metadata_bytes);
+    if (!document.isObject()) {
+        if (error) *error = "Запись карантина повреждена.";
+        return false;
+    }
+    const QuarantineRecord item = from_json(document.object());
+    if (item.id != id) {
+        if (error) *error = "Идентификатор записи не совпадает.";
+        return false;
+    }
+    metadata_file.close();
+
+    if (!QFile::remove(metadata_name)) {
+        if (error) *error = "Не удалось удалить запись карантина.";
+        return false;
+    }
+
+    const QString stored = data_path(id);
+    if (QFileInfo::exists(stored) && !QFile::remove(stored)) {
+        QSaveFile rollback(metadata_name);
+        const bool restored = rollback.open(QIODevice::WriteOnly) &&
+            rollback.write(metadata_bytes) == metadata_bytes.size() && rollback.commit();
+        if (error) {
+            *error = restored
+                ? "Не удалось удалить файл из карантина. Запись восстановлена."
+                : "Не удалось удалить файл из карантина или восстановить запись. Проверь каталог карантина вручную.";
+        }
+        return false;
+    }
+
+    if (error) error->clear();
+    return true;
+}
+
 bool QuarantineStore::restore(const QString& id, QString* error)
 {
     QFile metadata_file(metadata_path(id));

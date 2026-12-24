@@ -22,6 +22,7 @@ public:
     bool quarantine(const QString& source, const QString& sha256,
                     QuarantineRecord* record = nullptr, QString* error = nullptr);
     bool restore(const QString& id, QString* error = nullptr);
+    bool remove(const QString& id, QString* error = nullptr);
 
 private:
     QString metadata_path(const QString& id) const;
