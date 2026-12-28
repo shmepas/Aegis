@@ -85,6 +85,14 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    const auto missing_summary = aegis::analysis::file::scan_paths(
+        {fs_path(temporary_directory.filePath("missing"))}, signatures);
+    if (missing_summary.skipped_count != 1 || missing_summary.errors.size() != 1 ||
+        missing_summary.errors.front().message.empty()) {
+        std::cerr << "Пропущенный путь должен учитываться и иметь причину.\n";
+        return 1;
+    }
+
     std::cout << "Проверка контракта сканера пройдена.\n";
     return 0;
 }

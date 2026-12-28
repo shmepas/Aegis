@@ -733,9 +733,18 @@ private:
             }
         }
         const QString state = detections == 0 ? "Угроз не найдено" : QString("Найдено совпадений: %1").arg(detections);
-        QString summary_text = QString("%1 · файлов: %2 · объём: %3 · ошибок доступа: %4 · YARA: %5")
+        QString summary_text = QString("%1 · файлов: %2 · объём: %3 · ошибок: %4 · пропущено: %5 · YARA: %6")
             .arg(state).arg(summary.files.size()).arg(human_size(summary.total_bytes))
-            .arg(summary.errors.size()).arg(yara_available_ ? "включена" : "недоступна");
+            .arg(summary.errors.size()).arg(summary.skipped_count)
+            .arg(yara_available_ ? "включена" : "недоступна");
+        QStringList error_details;
+        for (const auto& error : summary.errors) {
+            const QString path = error.path.empty()
+                ? QStringLiteral("Компонент анализа")
+                : QString::fromStdU16String(error.path.u16string());
+            error_details.push_back(path + ": " + QString::fromStdString(error.message));
+        }
+        scan_summary_->setToolTip(error_details.join('\n'));
         if (omitted_rows != 0) summary_text += QString(" · не показано строк: %1").arg(omitted_rows);
         if (summary.time_limit_reached) summary_text += " · проверка завершена частично, обработаны не все файлы";
         scan_summary_->setText(summary_text);

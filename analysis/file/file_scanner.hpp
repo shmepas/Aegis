@@ -33,6 +33,7 @@ struct ScanSummary {
     std::vector<ScannedFile> files;
     std::vector<ScanError> errors;
     std::uintmax_t total_bytes{};
+    std::size_t skipped_count{};
     bool time_limit_reached{};
 };
 

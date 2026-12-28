@@ -41,6 +41,14 @@ void add_error(ScanSummary& summary,
     summary.errors.push_back(ScanError{path, message});
 }
 
+void add_skipped(ScanSummary& summary,
+                 const std::filesystem::path& path,
+                 const std::string& message)
+{
+    ++summary.skipped_count;
+    add_error(summary, path, message);
+}
+
 void add_indicator(ScannedFile& file, const QByteArray& sample,
                    const QByteArray& first, const QByteArray& second,
                    int score, const char* description)
@@ -114,7 +122,7 @@ bool scan_file(const std::filesystem::path& path,
 {
     QFile input(path_text(path));
     if (!input.open(QIODevice::ReadOnly)) {
-        add_error(summary, path, input.errorString().toStdString());
+        add_skipped(summary, path, input.errorString().toStdString());
         return true;
     }
 
@@ -127,7 +135,7 @@ bool scan_file(const std::filesystem::path& path,
         if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) return false;
         const QByteArray block = input.read(1024 * 1024);
         if (block.isEmpty() && input.error() != QFileDevice::NoError) {
-            add_error(summary, path, input.errorString().toStdString());
+            add_skipped(summary, path, input.errorString().toStdString());
             return true;
         }
         hasher.addData(block);
@@ -139,7 +147,7 @@ bool scan_file(const std::filesystem::path& path,
     }
 
     if (input.error() != QFileDevice::NoError) {
-        add_error(summary, path, input.errorString().toStdString());
+        add_skipped(summary, path, input.errorString().toStdString());
         return true;
     }
 
@@ -255,7 +263,7 @@ ScanSummary scan_paths(const std::vector<std::filesystem::path>& roots,
             files.push_back(path);
         };
         if (!root_info.exists()) {
-            add_error(combined, root, "Путь не найден или недоступен.");
+            add_skipped(combined, root, "Путь не найден или недоступен.");
             continue;
         }
         if (root_info.isFile()) {
@@ -263,21 +271,47 @@ ScanSummary scan_paths(const std::vector<std::filesystem::path>& roots,
             continue;
         }
         if (!root_info.isDir()) {
-            add_error(combined, root, "Путь не указывает на обычный файл или каталог.");
+            add_skipped(combined, root, "Путь не указывает на обычный файл или каталог.");
             continue;
         }
 
-        QDirIterator iterator(root_text,
-            QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot | QDir::NoSymLinks,
-            QDirIterator::Subdirectories);
-        while (iterator.hasNext()) {
+        std::vector<std::filesystem::path> directories{root};
+        while (!directories.empty()) {
             if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
                 combined.time_limit_reached = true;
                 break;
             }
-            const QString entry = iterator.next();
-            const QFileInfo entry_info = iterator.fileInfo();
-            if (entry_info.isFile() && !entry_info.isSymLink()) add_file(fs_path(entry));
+            const auto directory = std::move(directories.back());
+            directories.pop_back();
+            std::error_code ec;
+            std::filesystem::directory_iterator iterator(directory, ec);
+            if (ec) {
+                add_skipped(combined, directory, ec.message());
+                continue;
+            }
+            const std::filesystem::directory_iterator end;
+            while (iterator != end) {
+                if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
+                    combined.time_limit_reached = true;
+                    break;
+                }
+                const auto entry_path = iterator->path();
+                const auto status = iterator->symlink_status(ec);
+                if (ec) {
+                    add_skipped(combined, entry_path, ec.message());
+                    ec.clear();
+                } else if (std::filesystem::is_regular_file(status)) {
+                    add_file(entry_path);
+                } else if (std::filesystem::is_directory(status)) {
+                    directories.push_back(entry_path);
+                }
+                iterator.increment(ec);
+                if (ec) {
+                    add_skipped(combined, directory, ec.message());
+                    break;
+                }
+            }
+            if (combined.time_limit_reached) break;
         }
         if (combined.time_limit_reached) break;
     }
