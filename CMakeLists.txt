@@ -70,6 +70,12 @@ if(Qt6_FOUND)
     if(WIN32)
         target_link_libraries(aegis PRIVATE iphlpapi ws2_32)
         target_sources(aegis PRIVATE gui/qt/aegis.rc)
+        find_program(AEGIS_WINDEPLOYQT_EXECUTABLE NAMES windeployqt.exe
+            HINTS "${Qt6_DIR}/../../../bin" REQUIRED)
+        add_custom_command(TARGET aegis POST_BUILD
+            COMMAND "${AEGIS_WINDEPLOYQT_EXECUTABLE}" --compiler-runtime --no-translations "$<TARGET_FILE:aegis>"
+            COMMENT "Копирование Qt DLL и плагинов рядом с Aegis"
+            VERBATIM)
     endif()
 
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/signatures)
