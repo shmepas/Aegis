@@ -18,6 +18,7 @@ if(Qt6_FOUND)
     add_library(aegis_core
         analysis/process/graph_physics.cpp
         analysis/file/file_scanner.cpp
+        monitoring/windows/process/process_termination.cpp
         detection/signatures/signature_database.cpp
         response/quarantine/quarantine_store.cpp
     )
@@ -35,6 +36,11 @@ if(Qt6_FOUND)
     add_executable(aegis_graph_physics_test tests/analysis/graph_physics_test.cpp)
     target_link_libraries(aegis_graph_physics_test PRIVATE aegis_core)
     add_test(NAME aegis_graph_physics_contract COMMAND aegis_graph_physics_test)
+    if(WIN32)
+        add_executable(aegis_process_termination_test tests/monitoring/process_termination_test.cpp)
+        target_link_libraries(aegis_process_termination_test PRIVATE aegis_core)
+        add_test(NAME aegis_process_termination_contract COMMAND aegis_process_termination_test)
+    endif()
 
     add_executable(aegis_cli cli/main.cpp)
     target_link_libraries(aegis_cli PRIVATE aegis_core)

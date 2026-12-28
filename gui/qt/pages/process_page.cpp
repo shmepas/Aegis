@@ -1,7 +1,11 @@
 #include "gui/qt/pages/page_builders.hpp"
 #include "analysis/process/graph_physics.hpp"
+#include "monitoring/windows/process/process_termination.hpp"
 
 #include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QComboBox>
 #include <QGraphicsRectItem>
 #include <QGraphicsLineItem>
@@ -11,10 +15,13 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QElapsedTimer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QStandardPaths>
+#include <QTextStream>
 #include <QTimer>
 #include <QSet>
 #include <QVBoxLayout>
@@ -166,15 +173,24 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     auto* graph = new ProcessGraphView(split);
     graph->setScene(scene);
     graph->setBackgroundBrush(QColor("#10191f"));
-    auto* details = new QLabel("Выберите процесс на графе. Сетевые подключения доступны, если Windows разрешила прочитать таблицу IPv4.", split);
+    auto* details_panel = new QWidget(split);
+    auto* details_layout = new QVBoxLayout(details_panel);
+    auto* details = new QLabel("Выберите процесс на графе. Сетевые подключения доступны, если Windows разрешила прочитать таблицу IPv4.", details_panel);
     details->setWordWrap(true);
     details->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    details->setMinimumWidth(280);
-    details->setMaximumWidth(360);
     details->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-    details->setObjectName("card");
+    details->setObjectName("muted");
+    auto* terminate_one = new QPushButton("Завершить процесс…", details_panel);
+    auto* terminate_branch = new QPushButton("Завершить вместе с дочерними…", details_panel);
+    terminate_one->setEnabled(false);
+    terminate_branch->setEnabled(false);
+    details_layout->addWidget(details, 1);
+    details_layout->addWidget(terminate_one);
+    details_layout->addWidget(terminate_branch);
+    details_panel->setMinimumWidth(280);
+    details_panel->setMaximumWidth(360);
     split->addWidget(graph);
-    split->addWidget(details);
+    split->addWidget(details_panel);
     split->setStretchFactor(0, 1);
     layout->addWidget(split, 1);
 
@@ -309,6 +325,8 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                 else if (item.connections.isEmpty()) text += QStringLiteral("\nСетевые подключения: нет видимых IPv4 TCP/UDP записей");
                 else text += QStringLiteral("\nСетевые подключения:\n%1").arg(item.connections.join("\n"));
                 details->setText(text);
+                terminate_one->setEnabled(true);
+                terminate_branch->setEnabled(true);
                 if (double_click) {
                     const QString key = process_key(item);
                     if (expanded->contains(key)) expanded->remove(key);
@@ -421,6 +439,67 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
         else if (page->isVisible() && !physics->settled()) timer->start();
     });
     QObject::connect(widgets.refresh, &QPushButton::clicked, page, refresh_processes);
+    const auto terminate_action = [=](bool include_children) {
+        if (*selected < 0 || *selected >= records->size()) return;
+        const auto& chosen = records->at(*selected);
+        std::vector<int> targets{*selected};
+        if (include_children) {
+            for (qsizetype cursor = 0; cursor < static_cast<qsizetype>(targets.size()); ++cursor) {
+                const int parent_row = targets[static_cast<std::size_t>(cursor)];
+                for (int i = 0; i < records->size(); ++i) {
+                    const auto& child = records->at(i);
+                    if (child.parent_pid != records->at(parent_row).pid || child.creation_time == 0 ||
+                        records->at(parent_row).creation_time == 0 ||
+                        child.creation_time < records->at(parent_row).creation_time ||
+                        std::find(targets.begin(), targets.end(), i) != targets.end()) continue;
+                    targets.push_back(i);
+                }
+            }
+            std::sort(targets.begin(), targets.end(), [records](int left, int right) {
+                return records->at(left).creation_time > records->at(right).creation_time;
+            });
+        }
+        QStringList list;
+        for (int row : targets) {
+            const auto& process = records->at(row);
+            list.push_back(QStringLiteral("%1 — PID %2\n%3")
+                .arg(process.name).arg(process.pid)
+                .arg(process.path.isEmpty() ? QStringLiteral("путь недоступен") : process.path));
+        }
+        const QString action = include_children ? QStringLiteral("завершить выбранный процесс и его дочерние")
+                                                : QStringLiteral("завершить выбранный процесс");
+        QMessageBox confirm(QMessageBox::Warning, QStringLiteral("Подтверждение завершения"),
+            QStringLiteral("Будет выполнено действие: %1.\n\n%2\n\nПродолжить?")
+                .arg(action, list.join(QStringLiteral("\n\n"))), QMessageBox::Yes | QMessageBox::No, page);
+        confirm.setDefaultButton(QMessageBox::No);
+        if (confirm.exec() != QMessageBox::Yes) return;
+
+        QStringList failures;
+        for (int row : targets) {
+            const auto& process = records->at(row);
+            const auto result = aegis::monitoring::windows::terminate_process(process.pid, process.creation_time);
+            const QString log_dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            bool logged = QDir().mkpath(log_dir);
+            QFile log(QDir(log_dir).filePath(QStringLiteral("process-actions.log")));
+            if (logged && log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                QTextStream output(&log);
+                output << QDateTime::currentDateTime().toString(Qt::ISODateWithMs) << '\t'
+                       << (include_children ? "ветка" : "процесс") << '\t' << process.pid << '\t'
+                       << process.name << '\t' << process.path << '\t'
+                       << (result.terminated ? QStringLiteral("завершён") : result.error) << '\n';
+                logged = output.status() == QTextStream::Ok;
+            } else logged = false;
+            if (!logged) failures.push_back(QStringLiteral("PID %1 (%2): не удалось записать действие в журнал.")
+                .arg(process.pid).arg(process.name));
+            if (!result.terminated) failures.push_back(QStringLiteral("PID %1 (%2): %3")
+                .arg(process.pid).arg(process.name, result.error));
+        }
+        if (failures.isEmpty()) QMessageBox::information(page, QStringLiteral("Завершение процесса"), QStringLiteral("Команда завершения отправлена. Результат записан в журнал действий."));
+        else QMessageBox::warning(page, QStringLiteral("Не все процессы завершены"), failures.join('\n'));
+        refresh_processes();
+    };
+    QObject::connect(terminate_one, &QPushButton::clicked, page, [terminate_action] { terminate_action(false); });
+    QObject::connect(terminate_branch, &QPushButton::clicked, page, [terminate_action] { terminate_action(true); });
     return page;
 }
 
