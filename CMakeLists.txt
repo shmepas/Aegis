@@ -37,6 +37,20 @@ if(Qt6_FOUND)
     target_link_libraries(aegis_graph_physics_test PRIVATE aegis_core)
     add_test(NAME aegis_graph_physics_contract COMMAND aegis_graph_physics_test)
     if(WIN32)
+        add_library(aegis_installer_core installer/core/install_transaction.cpp)
+        target_include_directories(aegis_installer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(aegis_installer_core PRIVATE advapi32)
+
+        add_executable(aegis_setup_ui WIN32 installer/qt/setup_ui.cpp)
+        target_link_libraries(aegis_setup_ui PRIVATE aegis_installer_core Qt6::Widgets shell32 ole32)
+
+        add_executable(aegis_uninstall WIN32 installer/windows/uninstaller.cpp)
+        target_link_libraries(aegis_uninstall PRIVATE aegis_installer_core shell32 ole32)
+
+        add_executable(aegis_install_transaction_test tests/installer/install_transaction_test.cpp)
+        target_link_libraries(aegis_install_transaction_test PRIVATE aegis_installer_core)
+        add_test(NAME aegis_install_transaction_contract COMMAND aegis_install_transaction_test)
+
         add_executable(aegis_process_termination_test tests/monitoring/process_termination_test.cpp)
         target_link_libraries(aegis_process_termination_test PRIVATE aegis_core)
         add_test(NAME aegis_process_termination_contract COMMAND aegis_process_termination_test)
