@@ -13,6 +13,8 @@ if(CMAKE_CXX_COMPILER)
 endif()
 
 if(Qt6_FOUND)
+    enable_testing()
+
     add_library(aegis_core
         analysis/file/file_scanner.cpp
         detection/signatures/signature_database.cpp
@@ -20,6 +22,10 @@ if(Qt6_FOUND)
     )
     target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(aegis_core PUBLIC Qt6::Core)
+
+    add_executable(aegis_file_scanner_test tests/analysis/file_scanner_test.cpp)
+    target_link_libraries(aegis_file_scanner_test PRIVATE aegis_core)
+    add_test(NAME aegis_file_scanner_contract COMMAND aegis_file_scanner_test)
 
     add_executable(aegis_cli cli/main.cpp)
     target_link_libraries(aegis_cli PRIVATE aegis_core)
