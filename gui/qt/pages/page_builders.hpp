@@ -8,8 +8,13 @@
 #include <QTableWidget>
 #include <QTextEdit>
 #include <QWidget>
+#include <QGraphicsView>
+#include <QLineEdit>
+#include <QComboBox>
 
 #include <functional>
+
+#include "monitoring/windows/process/process_snapshot.hpp"
 
 namespace aegis::gui::pages {
 
@@ -30,9 +35,8 @@ struct ScanWidgets {
 };
 
 struct ProcessWidgets {
-    QTableWidget* table{};
     QPushButton* refresh{};
-    QProcess* list_job{};
+    std::function<void(aegis::monitoring::windows::ProcessSnapshot)> display_snapshot;
 };
 
 struct QuarantineWidgets {

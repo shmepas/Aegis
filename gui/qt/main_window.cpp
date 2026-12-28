@@ -2,6 +2,7 @@
 #include "detection/signatures/signature_database.hpp"
 #include "gui/qt/pages/page_builders.hpp"
 #include "response/quarantine/quarantine_store.hpp"
+#include "monitoring/windows/process/process_snapshot.hpp"
 
 #include <QApplication>
 #include <QDateTime>
@@ -38,6 +39,7 @@
 #include <QClipboard>
 #include <QQueue>
 #include <QSet>
+#include <QHash>
 #include <utility>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -223,10 +225,16 @@ private:
         aegis::gui::pages::ProcessWidgets processes;
         pages_->addWidget(aegis::gui::pages::create_process_page(pages_, processes,
             [this] { refresh_processes(); }));
-        process_table_ = processes.table;
         process_refresh_button_ = processes.refresh;
-        process_list_job_ = processes.list_job;
-        connect_process_list();
+        process_display_snapshot_ = std::move(processes.display_snapshot);
+        process_snapshot_watcher_ = new QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>(this);
+        connect(process_snapshot_watcher_, &QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>::finished,
+                this, [this] {
+            process_refresh_button_->setEnabled(true);
+            if (process_display_snapshot_) process_display_snapshot_(process_snapshot_watcher_->result());
+            statusBar()->showMessage(QString("Снимок процессов обновлён: %1 записей.")
+                .arg(process_snapshot_watcher_->result().processes.size()), 3000);
+        });
 
         aegis::gui::pages::QuarantineWidgets quarantine;
         pages_->addWidget(aegis::gui::pages::create_quarantine_page(pages_, quarantine,
@@ -309,37 +317,6 @@ private:
         tray_icon_->setToolTip(tooltip);
     }
 
-    void connect_process_list()
-    {
-        connect(process_list_job_, &QProcess::finished, this, [this](int exit_code, QProcess::ExitStatus exit_status) {
-            process_refresh_button_->setEnabled(true);
-            if (exit_status != QProcess::NormalExit || exit_code != 0) {
-                statusBar()->showMessage("Не удалось получить список процессов Windows.", 5000);
-                return;
-            }
-            const auto lines = process_list_job_->readAllStandardOutput().split('\n');
-            process_table_->setUpdatesEnabled(false);
-            process_table_->setRowCount(0);
-            for (const QByteArray& line : lines) {
-                const auto fields = line.trimmed().split(',');
-                if (fields.size() < 2) continue;
-                QString name = QString::fromLocal8Bit(fields[0]).remove('"');
-                QString pid = QString::fromLocal8Bit(fields[1]).remove('"');
-                const int row = process_table_->rowCount();
-                process_table_->insertRow(row);
-                process_table_->setItem(row, 0, new QTableWidgetItem(name));
-                process_table_->setItem(row, 1, new QTableWidgetItem(pid));
-                process_table_->setItem(row, 2, new QTableWidgetItem("Работает"));
-            }
-            process_table_->setUpdatesEnabled(true);
-            statusBar()->showMessage(QString("Процессов: %1").arg(process_table_->rowCount()), 3000);
-        });
-        connect(process_list_job_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-            if (error != QProcess::FailedToStart) return;
-            process_refresh_button_->setEnabled(true);
-            statusBar()->showMessage("Не удалось запустить tasklist для чтения процессов.", 5000);
-        });
-    }
     void show_page(qsizetype index)
     {
         if (index < 0 || index >= pages_->count()) return;
@@ -796,14 +773,50 @@ private:
 
     void refresh_processes()
     {
-#ifdef Q_OS_WIN
-        if (process_list_job_ == nullptr || process_list_job_->state() != QProcess::NotRunning) return;
+        if (process_snapshot_watcher_ == nullptr || process_snapshot_watcher_->isRunning()) return;
         process_refresh_button_->setEnabled(false);
-        statusBar()->showMessage("Обновляю список процессов…");
-        process_list_job_->start("tasklist", {"/FO", "CSV", "/NH"});
-#else
-        statusBar()->showMessage("Просмотр процессов пока доступен только в сборке Windows.", 5000);
-#endif
+        statusBar()->showMessage("Собираю дерево процессов, подключения и оценки файлов…");
+        const auto signatures = signatures_;
+        const bool signatures_loaded = signatures_loaded_;
+        const QString yara = yara_executable_;
+        const QString rules = app_file("engine/rules.yarc");
+        process_snapshot_watcher_->setFuture(QtConcurrent::run([signatures, signatures_loaded, yara, rules] {
+            auto snapshot = aegis::monitoring::windows::collect_process_snapshot();
+            if (!signatures_loaded) return snapshot;
+            struct Verdict { QString hash; QString severity; QStringList reasons; };
+            QHash<QString, Verdict> verdicts;
+            for (auto& process : snapshot.processes) {
+                if (process.path.isEmpty()) continue;
+                const QString folded = process.path.toCaseFolded();
+                if (verdicts.contains(folded)) continue;
+                const auto result = aegis::analysis::file::scan_path(fs_path(process.path), *signatures,
+                    fs_path(yara), fs_path(rules));
+                if (result.files.empty()) continue;
+                const auto& file = result.files.front();
+                Verdict verdict;
+                verdict.hash = QString::fromStdString(file.sha256);
+                if (!file.signature_name.empty() || !file.yara_matches.empty()) {
+                    verdict.severity = QStringLiteral("угроза");
+                    if (!file.signature_name.empty()) verdict.reasons.push_back(QString::fromStdString(file.signature_name));
+                    for (const auto& match : file.yara_matches) verdict.reasons.push_back(QString::fromStdString(match));
+                } else if (file.heuristic_score >= 40) {
+                    verdict.severity = QStringLiteral("подозрительно");
+                    for (const auto& reason : file.heuristic_reasons) verdict.reasons.push_back(QString::fromStdString(reason));
+                } else {
+                    verdict.severity = QStringLiteral("нет находок");
+                    if (file.heuristic_score > 0) verdict.reasons.push_back(QStringLiteral("Слабые эвристические признаки: %1/100").arg(file.heuristic_score));
+                }
+                verdicts.insert(folded, std::move(verdict));
+            }
+            for (auto& process : snapshot.processes) {
+                const auto it = verdicts.constFind(process.path.toCaseFolded());
+                if (it == verdicts.cend()) continue;
+                process.sha256 = it->hash;
+                process.severity = it->severity;
+                process.reasons = it->reasons;
+            }
+            return snapshot;
+        }));
     }
 
     void refresh_intel()
@@ -885,9 +898,9 @@ private:
     QPushButton* scan_cancel_button_{};
     QTableWidget* results_{};
     QTableWidget* overview_results_{};
-    QTableWidget* process_table_{};
-    QProcess* process_list_job_{};
     QPushButton* process_refresh_button_{};
+    std::function<void(aegis::monitoring::windows::ProcessSnapshot)> process_display_snapshot_;
+    QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>* process_snapshot_watcher_{};
     QTableWidget* quarantine_table_{};
     QFileSystemWatcher* monitor_watcher_{};
     QTimer* monitor_debounce_{};

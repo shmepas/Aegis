@@ -42,7 +42,8 @@ if(Qt6_FOUND)
             gui/qt/pages/quarantine_page.cpp
             gui/qt/pages/intel_page.cpp
             gui/qt/pages/monitor_page.cpp
-            gui/qt/pages/settings_page.cpp)
+            gui/qt/pages/settings_page.cpp
+            monitoring/windows/process/process_snapshot.cpp)
     else()
         qt_add_executable(aegis gui/qt/main.cpp gui/qt/main_window.cpp
             gui/qt/pages/overview_page.cpp
@@ -51,10 +52,12 @@ if(Qt6_FOUND)
             gui/qt/pages/quarantine_page.cpp
             gui/qt/pages/intel_page.cpp
             gui/qt/pages/monitor_page.cpp
-            gui/qt/pages/settings_page.cpp)
+            gui/qt/pages/settings_page.cpp
+            monitoring/windows/process/process_snapshot.cpp)
     endif()
     target_link_libraries(aegis PRIVATE aegis_core Qt6::Widgets Qt6::Concurrent)
     if(WIN32)
+        target_link_libraries(aegis PRIVATE iphlpapi ws2_32)
         target_sources(aegis PRIVATE gui/qt/aegis.rc)
     endif()
 
