@@ -1,6 +1,6 @@
 ﻿param(
     [string]$QtRoot = 'C:\Qt\6.12.1\mingw_64',
-    [string]$Version = '0.3.3-preview'
+    [string]$Version = '0.3.4-preview'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,13 +11,16 @@ $ninja = Join-Path $qtBase 'Tools\Ninja\ninja.exe'
 $mingw = Join-Path $qtBase 'Tools\mingw1510_64\bin'
 $build = Join-Path $repo 'out\build\qt-mingw-release'
 $release = Join-Path $repo 'release'
-$setupName = "Aegis-Setup-$Version-TEST-VM.exe"
+$setupName = "Aegis-Setup-$Version-Qt-TEST-VM.exe"
 $setupPath = Join-Path $release $setupName
+$innoName = "Aegis-Setup-$Version-Inno-TEST-VM.exe"
+$innoPath = Join-Path $release $innoName
 
 if (-not (Test-Path -LiteralPath $cmake -PathType Leaf)) { throw "Не найден CMake: $cmake" }
 if (-not (Test-Path -LiteralPath $ninja -PathType Leaf)) { throw "Не найден Ninja: $ninja" }
 if (-not (Test-Path -LiteralPath (Join-Path $QtRoot 'bin\windeployqt.exe') -PathType Leaf)) { throw "Не найден Qt в $QtRoot" }
 if (Test-Path -LiteralPath $setupPath) { throw "Файл уже существует; во избежание перезаписи сборка остановлена: $setupPath" }
+if (Test-Path -LiteralPath $innoPath) { throw "Файл уже существует; во избежание перезаписи сборка остановлена: $innoPath" }
 
 $env:PATH = (Join-Path $QtRoot 'bin') + ';' + $mingw + ';' + (Split-Path $ninja -Parent) + ';' + $env:PATH
 $prefix = $QtRoot.Replace('\', '/')
@@ -65,6 +68,14 @@ foreach ($directory in @('platforms', 'imageformats', 'iconengines', 'styles', '
 Rename-Item -LiteralPath (Join-Path $stage 'aegis.exe') -NewName 'Aegis.exe'
 
 $installedFiles = Get-ChildItem -LiteralPath $stage -File -Recurse | Where-Object { $_.Name -ne 'AegisSetupUi.exe' } | Sort-Object { $_.FullName.Substring($stage.Length + 1).Replace('\', '/') }
+$innoStage = Join-Path $repo "out\qt-installer-inno-$stamp"
+New-Item -ItemType Directory -Path $innoStage | Out-Null
+foreach ($file in $installedFiles) {
+    $relative = $file.FullName.Substring($stage.Length + 1)
+    $destination = Join-Path $innoStage $relative
+    New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
+    Copy-Item -LiteralPath $file.FullName -Destination $destination
+}
 $manifest = Join-Path $stage 'aegis-payload.manifest'
 Set-Content -LiteralPath $manifest -Value 'AEGIS_PACKAGE_MANIFEST_1' -Encoding ascii
 foreach ($file in $installedFiles) {
@@ -113,6 +124,15 @@ try {
 $selfTest = Start-Process -FilePath $setupPath -ArgumentList '--verify-package' -Wait -PassThru -NoNewWindow
 if ($selfTest.ExitCode -ne 0) { throw 'Проверка самораспаковки встроенным bootstrap завершилась ошибкой.' }
 
+$innoCandidates = @('C:\Program Files\Inno Setup 7\ISCC.exe', 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')
+$innoCompiler = $innoCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $innoCompiler) { throw 'Не найден Inno Setup 6 или 7; парный Inno-установщик не собран.' }
+$innoScript = Join-Path $repo 'installer\windows\Aegis.iss'
+$versionDefine = "--define=AppVersion=$Version"
+$stageDefine = '--define=AppStageDir="' + $innoStage + '"'
+& $innoCompiler $versionDefine $stageDefine $innoScript
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $innoPath -PathType Leaf)) { throw 'Сборка Inno-установщика завершилась ошибкой.' }
+
 # Проверяем CAB встроенным распаковщиком, манифест и SHA-256 каждого устанавливаемого файла.
 $verification = Join-Path $stage 'verification'
 New-Item -ItemType Directory -Path $verification | Out-Null
@@ -133,18 +153,20 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 $notes = @"
 # Aegis $Version — предварительная сборка для изолированной VM
 
-Эта неподписанная сборка предназначена только для тестирования в виртуальной машине. Не распространять и не устанавливать на рабочую систему.
+Оба неподписанных установщика предназначены только для тестирования в виртуальной машине. Не распространять и не устанавливать на рабочую систему.
 
-Установщик работает от имени текущего пользователя, распаковывает пакет средствами Windows и ставит Aegis в `%LOCALAPPDATA%\Programs\Aegis`. При установке проверяются SHA-256 файлов пакета. Встроенный манифест не является цифровой подписью и не подтверждает издателя.
+`$setupName` — установщик Qt, работает от имени текущего пользователя и ставит Aegis в `%LOCALAPPDATA%\Programs\Aegis`. `$innoName` — альтернативный установщик Inno Setup с обычным запросом UAC и установкой в Program Files. Qt-манифест проверяет SHA-256 файлов пакета, но не удостоверяет издателя.
 
 Ограничения: защитный драйвер не устанавливается; постоянная защита Windows не заявляется; реальное поведение установщика и удаления на чистой Windows и восстановление после внезапного отключения питания требуют ручной проверки в VM. Qt и MinGW runtime включены в пакет. Системные настройки Microsoft Defender не меняются.
 "@
 $notesPath = Join-Path $release "RELEASE-NOTES-$Version-TEST-VM.md"
 Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
-$noticePath = Join-Path $release "TEST-VM-ONLY-$Version.txt"
-Set-Content -LiteralPath $noticePath -Value 'НЕ ПУБЛИКОВАТЬ. Неподписанная предварительная сборка только для изолированной тестовой виртуальной машины.' -Encoding utf8
-$hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath (Join-Path $release "SHA256SUMS-$Version.txt") -Value "$hash *$setupName" -Encoding ascii
-Write-Output "Сборка готова (локально, не опубликована): $setupPath"
-Write-Output "SHA-256: $hash"
+ $noticePath = Join-Path $release "TEST-VM-ONLY-$Version.txt"
+Set-Content -LiteralPath $noticePath -Value 'НЕ ПУБЛИКОВАТЬ. Оба неподписанных установщика предназначены только для изолированной тестовой виртуальной машины.' -Encoding utf8
+$qtHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$innoHash = (Get-FileHash -LiteralPath $innoPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -LiteralPath (Join-Path $release "SHA256SUMS-$Version.txt") -Value @("$qtHash *$setupName", "$innoHash *$innoName") -Encoding ascii
+Write-Output "Сборка готова (локально, не опубликована): $setupPath и $innoPath"
+Write-Output "SHA-256 Qt: $qtHash"
+Write-Output "SHA-256 Inno: $innoHash"
 Write-Output "Протокол и предупреждение: $notesPath, $noticePath"
