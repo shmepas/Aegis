@@ -95,6 +95,7 @@ if(Qt6_FOUND)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/signatures)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/engine)
     file(COPY assets/icons DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+    file(COPY assets/installer DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/assets)
     configure_file(detection/signatures/sha256.txt
         ${CMAKE_CURRENT_BINARY_DIR}/signatures/sha256.txt COPYONLY)
     configure_file(detection/signatures/THREAT-SIGNATURES-NOTICE.md

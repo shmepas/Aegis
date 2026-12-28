@@ -12,9 +12,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMovie>
 #include <QProgressBar>
 #include <QProcess>
 #include <QPushButton>
@@ -149,10 +152,41 @@ public:
     SetupWindow()
     {
         setWindowTitle(QStringLiteral("Aegis — установка"));
-        setMinimumSize(720, 470);
-        auto* root = new QVBoxLayout(this);
+        setMinimumSize(860, 560);
+        const QString app_dir = QCoreApplication::applicationDirPath();
+        setWindowIcon(QIcon(QDir(app_dir).filePath("icons/aegis.ico")));
+        auto* root = new QHBoxLayout(this);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        auto* sidebar = new QFrame(this);
+        sidebar->setObjectName("sidebar");
+        sidebar->setFixedWidth(250);
+        auto* sidebar_layout = new QVBoxLayout(sidebar);
+        sidebar_layout->setContentsMargins(14, 14, 14, 14);
+        auto* artwork = new QLabel(sidebar);
+        artwork->setAlignment(Qt::AlignCenter);
+        artwork->setMinimumHeight(190);
+        auto* movie = new QMovie(QDir(app_dir).filePath("assets/installer/aegis_installer.gif"), QByteArray(), artwork);
+        if (movie->isValid()) { artwork->setMovie(movie); movie->start(); }
+        else artwork->setPixmap(QIcon(QDir(app_dir).filePath("icons/aegis.ico")).pixmap(128, 128));
+        auto* brand = new QLabel(QStringLiteral("AEGIS"), sidebar);
+        brand->setObjectName("brand");
+        brand->setAlignment(Qt::AlignCenter);
+        auto* subtitle = new QLabel(QStringLiteral("УСТАНОВКА ЗАЩИТЫ"), sidebar);
+        subtitle->setObjectName("subtitle");
+        subtitle->setAlignment(Qt::AlignCenter);
+        sidebar_layout->addWidget(artwork, 1);
+        sidebar_layout->addWidget(brand);
+        sidebar_layout->addWidget(subtitle);
+        sidebar_layout->addStretch(1);
+        root->addWidget(sidebar);
+        auto* body = new QWidget(this);
+        auto* body_layout = new QVBoxLayout(body);
+        body_layout->setContentsMargins(28, 24, 28, 20);
+        body_layout->setSpacing(16);
+        root->addWidget(body, 1);
         pages_ = new QStackedWidget(this);
-        root->addWidget(pages_, 1);
+        body_layout->addWidget(pages_, 1);
         auto* navigation = new QHBoxLayout;
         back_ = new QPushButton(QStringLiteral("Назад"), this);
         next_ = new QPushButton(QStringLiteral("Далее"), this);
@@ -161,7 +195,7 @@ public:
         navigation->addStretch(1);
         navigation->addWidget(cancel_);
         navigation->addWidget(next_);
-        root->addLayout(navigation);
+        body_layout->addLayout(navigation);
 
         auto* welcome = new QLabel(QStringLiteral("Установка Aegis\n\nТолько для текущего пользователя.\n\nПапка установки:\n%LOCALAPPDATA%\\Programs\\Aegis\n\nНастройки и карантин хранятся отдельно."), pages_);
         welcome->setWordWrap(true);
@@ -214,6 +248,21 @@ public:
         connect(next_, &QPushButton::clicked, this, [this] { advance(); });
         connect(accepted_, &QCheckBox::toggled, this, [this] { update_buttons(); });
         update_buttons();
+        setStyleSheet(R"(
+            QWidget { background: #10191e; color: #e4f0f3; font-family: "Segoe UI"; font-size: 10pt; }
+            #sidebar { background: #0a1217; border-right: 1px solid #263c43; }
+            #brand { color: #80dbc9; font-size: 23pt; font-weight: 700; letter-spacing: 2px; }
+            #subtitle { color: #83a8b2; font-size: 8pt; letter-spacing: 1px; }
+            QLabel { color: #d7e6eb; }
+            QTextBrowser { background: #142329; border: 1px solid #2b474e; border-radius: 8px; padding: 10px; }
+            QCheckBox { spacing: 9px; }
+            QCheckBox::indicator { width: 18px; height: 18px; }
+            QPushButton { background: #1b343a; color: #e7f8f6; border: 1px solid #31525a; border-radius: 8px; padding: 9px 18px; }
+            QPushButton:hover { background: #25464b; border-color: #69cbb9; }
+            QPushButton:disabled { color: #70858b; background: #172126; }
+            QProgressBar { background: #142329; border: 1px solid #31525a; border-radius: 7px; height: 20px; text-align: center; }
+            QProgressBar::chunk { background: #68c9b5; border-radius: 6px; }
+        )");
     }
 private:
     void update_buttons()
