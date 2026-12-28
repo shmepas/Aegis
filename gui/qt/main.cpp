@@ -622,7 +622,7 @@ private:
         for (const QStorageInfo& volume : QStorageInfo::mountedVolumes()) {
             if (!volume.isValid() || !volume.isReady()) continue;
             const QString root = QDir::cleanPath(volume.rootPath());
-            if (root.size() != 3 || root.at(1) != QLatin1Char(':')) continue;
+            if (root.isEmpty() || root.startsWith(QStringLiteral("//"))) continue;
 
             const QString key = root.toCaseFolded();
             if (seen.contains(key)) continue;
