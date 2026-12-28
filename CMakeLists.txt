@@ -35,9 +35,23 @@ if(Qt6_FOUND)
     target_link_libraries(aegis_cli PRIVATE aegis_core)
 
     if(WIN32)
-        qt_add_executable(aegis WIN32 gui/qt/main.cpp gui/qt/main_window.cpp)
+        qt_add_executable(aegis WIN32 gui/qt/main.cpp gui/qt/main_window.cpp
+            gui/qt/pages/overview_page.cpp
+            gui/qt/pages/scan_page.cpp
+            gui/qt/pages/process_page.cpp
+            gui/qt/pages/quarantine_page.cpp
+            gui/qt/pages/intel_page.cpp
+            gui/qt/pages/monitor_page.cpp
+            gui/qt/pages/settings_page.cpp)
     else()
-        qt_add_executable(aegis gui/qt/main.cpp gui/qt/main_window.cpp)
+        qt_add_executable(aegis gui/qt/main.cpp gui/qt/main_window.cpp
+            gui/qt/pages/overview_page.cpp
+            gui/qt/pages/scan_page.cpp
+            gui/qt/pages/process_page.cpp
+            gui/qt/pages/quarantine_page.cpp
+            gui/qt/pages/intel_page.cpp
+            gui/qt/pages/monitor_page.cpp
+            gui/qt/pages/settings_page.cpp)
     endif()
     target_link_libraries(aegis PRIVATE aegis_core Qt6::Widgets Qt6::Concurrent)
     if(WIN32)

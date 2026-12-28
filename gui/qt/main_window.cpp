@@ -1,5 +1,6 @@
 #include "analysis/file/file_scanner.hpp"
 #include "detection/signatures/signature_database.hpp"
+#include "gui/qt/pages/page_builders.hpp"
 #include "response/quarantine/quarantine_store.hpp"
 
 #include <QApplication>
@@ -14,6 +15,7 @@
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QLabel>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QMainWindow>
 #include <QProcess>
@@ -83,21 +85,6 @@ struct ScanProgressState {
     std::atomic_size_t total{};
     std::atomic_bool cancel_requested{};
 };
-
-QWidget* card(const QString& title, const QString& body, QWidget* parent = nullptr)
-{
-    auto* box = new QWidget(parent);
-    box->setObjectName("card");
-    auto* layout = new QVBoxLayout(box);
-    auto* heading = new QLabel(title, box);
-    heading->setObjectName("cardTitle");
-    auto* text = new QLabel(body, box);
-    text->setWordWrap(true);
-    text->setObjectName("muted");
-    layout->addWidget(heading);
-    layout->addWidget(text);
-    return box;
-}
 
 class MainWindow final : public QMainWindow {
 public:
@@ -187,15 +174,12 @@ private:
         side_layout->addWidget(subtitle);
         side_layout->addSpacing(25);
 
-        const QStringList names{"Обзор", "Проверка", "Процессы", "Карантин", "База знаний", "Мониторинг", "Настройки"};
-        for (qsizetype i = 0; i < names.size(); ++i) {
-            auto* button = new QPushButton(names[i], sidebar);
-            button->setObjectName("navButton");
-            button->setCheckable(true);
-            nav_buttons_.push_back(button);
-            side_layout->addWidget(button);
-            connect(button, &QPushButton::clicked, this, [this, i] { show_page(i); });
-        }
+        navigation_ = new QListWidget(sidebar);
+        navigation_->setObjectName("navigation");
+        navigation_->addItems({"Обзор", "Проверка", "Процессы", "Карантин", "База знаний", "Мониторинг", "Настройки"});
+        side_layout->addWidget(navigation_);
+        connect(navigation_, &QListWidget::currentRowChanged, this,
+                [this](int index) { show_page(index); });
         side_layout->addStretch();
         auto* version = new QLabel("AEGIS 0.2 · ЛОКАЛЬНЫЙ РЕЖИМ", sidebar);
         version->setObjectName("sideCaption");
@@ -216,13 +200,57 @@ private:
         content_layout->addLayout(top);
 
         pages_ = new QStackedWidget(content);
-        pages_->addWidget(build_overview_page());
-        pages_->addWidget(build_scan_page());
-        pages_->addWidget(build_process_page());
-        pages_->addWidget(build_quarantine_page());
-        pages_->addWidget(build_intel_page());
-        pages_->addWidget(build_monitor_page());
-        pages_->addWidget(build_settings_page());
+        aegis::gui::pages::OverviewWidgets overview;
+        pages_->addWidget(aegis::gui::pages::create_overview_page(pages_, overview,
+            [this] { start_quick_scan(); }, [this] { start_full_scan(); }, [this] { choose_scan(); }));
+        hero_title_ = overview.hero_title;
+        hero_text_ = overview.hero_text;
+        files_card_ = overview.files_card;
+        threats_card_ = overview.threats_card;
+        base_card_ = overview.base_card;
+        overview_results_ = overview.results;
+
+        aegis::gui::pages::ScanWidgets scan;
+        pages_->addWidget(aegis::gui::pages::create_scan_page(pages_, scan,
+            [this] { choose_scan(); }, [this] { start_quick_scan(); }, [this] { start_full_scan(); },
+            [this] { scan_progress_state_->cancel_requested.store(true, std::memory_order_relaxed); scan_cancel_button_->setEnabled(false); },
+            [this] { quarantine_selected(); }));
+        progress_ = scan.progress;
+        scan_cancel_button_ = scan.cancel;
+        scan_summary_ = scan.summary;
+        results_ = scan.results;
+
+        aegis::gui::pages::ProcessWidgets processes;
+        pages_->addWidget(aegis::gui::pages::create_process_page(pages_, processes,
+            [this] { refresh_processes(); }));
+        process_table_ = processes.table;
+        process_refresh_button_ = processes.refresh;
+        process_list_job_ = processes.list_job;
+        connect_process_list();
+
+        aegis::gui::pages::QuarantineWidgets quarantine;
+        pages_->addWidget(aegis::gui::pages::create_quarantine_page(pages_, quarantine,
+            [this] { quarantine_file(); }, [this] { restore_selected(); }, [this] { remove_quarantined(); }));
+        quarantine_table_ = quarantine.table;
+
+        aegis::gui::pages::IntelWidgets intel;
+        pages_->addWidget(aegis::gui::pages::create_intel_page(pages_, intel));
+        intel_text_ = intel.text;
+
+        aegis::gui::pages::MonitorWidgets monitor;
+        pages_->addWidget(aegis::gui::pages::create_monitor_page(pages_, monitor,
+            [this] { add_monitor_folder(); }, [this] { clear_monitoring(); },
+            [this](const QString& path) { register_monitor_tree(path); enqueue_monitor_path(path); },
+            [this](const QString& path) {
+                if (QFileInfo::exists(path) && !monitor_watcher_->files().contains(path)) monitor_watcher_->addPath(path);
+                enqueue_monitor_path(path);
+            }));
+        monitor_status_ = monitor.status;
+        monitor_results_ = monitor.results;
+        monitor_events_ = monitor.events;
+        monitor_watcher_ = monitor.watcher;
+
+        pages_->addWidget(aegis::gui::pages::create_settings_page(pages_, quarantine_.directory()));
         for (int i = 0; i < pages_->count(); ++i) {
             auto* effect = new QGraphicsOpacityEffect(pages_->widget(i));
             effect->setOpacity(1.0);
@@ -281,136 +309,8 @@ private:
         tray_icon_->setToolTip(tooltip);
     }
 
-    QWidget* build_overview_page()
+    void connect_process_list()
     {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* hero = new QWidget(page);
-        hero->setObjectName("hero");
-        auto* hero_layout = new QVBoxLayout(hero);
-        hero_title_ = new QLabel("Устройство готово к проверке", hero);
-        hero_title_->setObjectName("heroTitle");
-        hero_text_ = new QLabel("Запусти проверку файлов. Анализ выполняется на этом компьютере.", hero);
-        hero_text_->setObjectName("heroText");
-        hero_text_->setWordWrap(true);
-        hero_layout->addWidget(hero_title_);
-        hero_layout->addWidget(hero_text_);
-        auto* actions = new QHBoxLayout;
-        auto* quick = new QPushButton("Быстрая проверка", hero);
-        quick->setObjectName("primaryButton");
-        auto* full = new QPushButton("Полная проверка", hero);
-        auto* choose = new QPushButton("Выбрать файлы или папку", hero);
-        actions->addWidget(quick);
-        actions->addWidget(full);
-        actions->addWidget(choose);
-        actions->addStretch();
-        hero_layout->addSpacing(12);
-        hero_layout->addLayout(actions);
-        connect(quick, &QPushButton::clicked, this, [this] { start_quick_scan(); });
-        connect(full, &QPushButton::clicked, this, [this] { start_full_scan(); });
-        connect(choose, &QPushButton::clicked, this, [this] { choose_scan(); });
-        layout->addWidget(hero);
-
-        auto* cards = new QHBoxLayout;
-        files_card_ = card("Файлы проверены", "0", page);
-        threats_card_ = card("Найдено совпадений", "0", page);
-        base_card_ = card("Локальные сигнатуры", "Загрузка…", page);
-        cards->addWidget(files_card_);
-        cards->addWidget(threats_card_);
-        cards->addWidget(base_card_);
-        layout->addLayout(cards);
-
-        auto* recent_label = new QLabel("Последняя проверка", page);
-        recent_label->setObjectName("sectionTitle");
-        layout->addWidget(recent_label);
-        overview_results_ = make_results_table(page);
-        layout->addWidget(overview_results_, 1);
-        return page;
-    }
-
-    QWidget* build_scan_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* row = new QHBoxLayout;
-        auto* selected = new QPushButton("Выборочная проверка…", page);
-        auto* quick = new QPushButton("Быстрая", page);
-        auto* full = new QPushButton("Полная", page);
-        row->addWidget(selected);
-        row->addWidget(quick);
-        row->addWidget(full);
-        row->addStretch();
-        layout->addLayout(row);
-        connect(selected, &QPushButton::clicked, this, [this] { choose_scan(); });
-        connect(quick, &QPushButton::clicked, this, [this] { start_quick_scan(); });
-        connect(full, &QPushButton::clicked, this, [this] { start_full_scan(); });
-        auto* progress_row = new QHBoxLayout;
-        progress_ = new QProgressBar(page);
-        progress_->setRange(0, 1000);
-        progress_->setValue(0);
-        progress_->setFormat("Ожидание запуска");
-        progress_row->addWidget(progress_, 1);
-        scan_cancel_button_ = new QPushButton("Отменить", page);
-        scan_cancel_button_->setEnabled(false);
-        progress_row->addWidget(scan_cancel_button_);
-        layout->addLayout(progress_row);
-        connect(scan_cancel_button_, &QPushButton::clicked, this, [this] {
-            scan_progress_state_->cancel_requested.store(true, std::memory_order_relaxed);
-            scan_cancel_button_->setEnabled(false);
-        });
-        scan_summary_ = new QLabel("Результаты появятся после завершения проверки.", page);
-        scan_summary_->setObjectName("muted");
-        layout->addWidget(scan_summary_);
-        results_ = make_results_table(page);
-        layout->addWidget(results_, 1);
-        auto* quarantine_button = new QPushButton("Поместить выбранную находку в карантин", page);
-        quarantine_button->setObjectName("dangerButton");
-        layout->addWidget(quarantine_button, 0, Qt::AlignRight);
-        connect(quarantine_button, &QPushButton::clicked, this, [this] { quarantine_selected(); });
-        return page;
-    }
-
-    QWidget* build_process_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* intro = new QLabel("Список процессов Windows на момент обновления. Aegis пока не перехватывает запуск и не блокирует процессы автоматически.", page);
-        intro->setWordWrap(true);
-        intro->setObjectName("muted");
-        layout->addWidget(intro);
-        process_table_ = new QTableWidget(page);
-        process_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        process_table_->setColumnCount(3);
-        process_table_->setHorizontalHeaderLabels({"Процесс", "PID", "Состояние"});
-        process_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-        process_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-        process_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        process_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-        process_table_->setSelectionMode(QAbstractItemView::SingleSelection);
-        process_table_->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(process_table_, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
-            const QModelIndex index = process_table_->indexAt(position);
-            if (!index.isValid()) return;
-            process_table_->selectRow(index.row());
-            const int row = index.row();
-            QMenu menu(this);
-            QAction* copy_name = menu.addAction("Копировать имя процесса");
-            QAction* copy_pid = menu.addAction("Копировать PID");
-            menu.addSeparator();
-            QAction* refresh = menu.addAction("Обновить список");
-            QAction* chosen = menu.exec(process_table_->viewport()->mapToGlobal(position));
-            if (chosen == copy_name && process_table_->item(row, 0))
-                QApplication::clipboard()->setText(process_table_->item(row, 0)->text());
-            else if (chosen == copy_pid && process_table_->item(row, 1))
-                QApplication::clipboard()->setText(process_table_->item(row, 1)->text());
-            else if (chosen == refresh) refresh_processes();
-        });
-        layout->addWidget(process_table_, 1);
-        auto* refresh = new QPushButton("Обновить список", page);
-        process_refresh_button_ = refresh;
-        layout->addWidget(refresh, 0, Qt::AlignRight);
-        connect(refresh, &QPushButton::clicked, this, [this] { refresh_processes(); });
-        process_list_job_ = new QProcess(this);
         connect(process_list_job_, &QProcess::finished, this, [this](int exit_code, QProcess::ExitStatus exit_status) {
             process_refresh_button_->setEnabled(true);
             if (exit_status != QProcess::NormalExit || exit_code != 0) {
@@ -439,133 +339,7 @@ private:
             process_refresh_button_->setEnabled(true);
             statusBar()->showMessage("Не удалось запустить tasklist для чтения процессов.", 5000);
         });
-        return page;
     }
-
-    QWidget* build_quarantine_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* info = new QLabel("Карантин хранится в профиле пользователя. При восстановлении Aegis проверяет SHA-256 и не перезаписывает существующие файлы.", page);
-        info->setWordWrap(true);
-        info->setObjectName("muted");
-        layout->addWidget(info);
-        quarantine_table_ = new QTableWidget(page);
-        quarantine_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        quarantine_table_->setColumnCount(4);
-        quarantine_table_->setHorizontalHeaderLabels({"Исходный путь", "SHA-256", "Добавлен", "ID"});
-        quarantine_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-        quarantine_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-        quarantine_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        quarantine_table_->setColumnHidden(3, true);
-        layout->addWidget(quarantine_table_, 1);
-        auto* actions = new QHBoxLayout;
-        auto* add_file = new QPushButton("Добавить файл в карантин…", page);
-        auto* restore = new QPushButton("Восстановить выбранный файл", page);
-        auto* remove = new QPushButton("Удалить из карантина", page);
-        actions->addWidget(add_file);
-        actions->addStretch();
-        actions->addWidget(restore);
-        actions->addWidget(remove);
-        layout->addLayout(actions);
-        connect(add_file, &QPushButton::clicked, this, [this] { quarantine_file(); });
-        connect(restore, &QPushButton::clicked, this, [this] { restore_selected(); });
-        connect(remove, &QPushButton::clicked, this, [this] { remove_quarantined(); });
-        return page;
-    }
-
-    QWidget* build_intel_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* heading = new QLabel("Локальные данные обнаружения", page);
-        heading->setObjectName("sectionTitle");
-        layout->addWidget(heading);
-        intel_text_ = new QTextEdit(page);
-        intel_text_->setReadOnly(true);
-        layout->addWidget(intel_text_, 1);
-        return page;
-    }
-
-    QWidget* build_monitor_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        auto* intro = new QLabel("Наблюдение за выбранными папками. При изменении или появлении файла Aegis запускает проверку. Эта функция не блокирует запуск файла и не заменяет драйвер защиты в реальном времени.", page);
-        intro->setWordWrap(true);
-        intro->setObjectName("muted");
-        layout->addWidget(intro);
-
-        auto* controls = new QHBoxLayout;
-        monitor_status_ = new QLabel("Папки не выбраны", page);
-        monitor_status_->setObjectName("muted");
-        auto* add_folder = new QPushButton("Добавить папку", page);
-        auto* clear = new QPushButton("Остановить наблюдение", page);
-        controls->addWidget(monitor_status_);
-        controls->addStretch();
-        controls->addWidget(add_folder);
-        controls->addWidget(clear);
-        layout->addLayout(controls);
-        connect(add_folder, &QPushButton::clicked, this, [this] { add_monitor_folder(); });
-        connect(clear, &QPushButton::clicked, this, [this] { clear_monitoring(); });
-
-        monitor_results_ = new QLabel("Результат автоматической проверки появится здесь.", page);
-        monitor_results_->setObjectName("muted");
-        monitor_results_->setWordWrap(true);
-        layout->addWidget(monitor_results_);
-
-        monitor_events_ = new QTableWidget(page);
-        monitor_events_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        monitor_events_->setColumnCount(3);
-        monitor_events_->setHorizontalHeaderLabels({"Время", "Путь", "Состояние"});
-        monitor_events_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        monitor_events_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-        monitor_events_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        layout->addWidget(monitor_events_, 1);
-
-        monitor_watcher_ = new QFileSystemWatcher(this);
-        connect(monitor_watcher_, &QFileSystemWatcher::directoryChanged, this, [this](const QString& path) {
-            register_monitor_tree(path);
-            enqueue_monitor_path(path);
-        });
-        connect(monitor_watcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
-            if (QFileInfo::exists(path) && !monitor_watcher_->files().contains(path)) monitor_watcher_->addPath(path);
-            enqueue_monitor_path(path);
-        });
-        return page;
-    }
-
-    QWidget* build_settings_page()
-    {
-        auto* page = new QWidget;
-        auto* layout = new QVBoxLayout(page);
-        layout->addWidget(card("Каталог карантина", quarantine_.directory(), page));
-        layout->addWidget(card("Базы обнаружения", "Сигнатуры SHA-256 и YARA загружаются из каталога рядом с aegis.exe. Обновление выполняется вручную.", page));
-        layout->addWidget(card("Сбор данных", "Сканирование выполняется локально. Файлы и хеши не отправляются в облачные сервисы.", page));
-        layout->addStretch();
-        return page;
-    }
-
-    QTableWidget* make_results_table(QWidget* parent)
-    {
-        auto* table = new QTableWidget(parent);
-        table->setColumnCount(5);
-        table->setHorizontalHeaderLabels({"Оценка", "Файл", "Размер", "SHA-256", "Обнаружено"});
-        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
-        table->setSelectionBehavior(QAbstractItemView::SelectRows);
-        table->setSelectionMode(QAbstractItemView::SingleSelection);
-        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        table->setAlternatingRowColors(true);
-        connect(table, &QTableWidget::cellDoubleClicked, this, [this, table](int row, int) {
-            show_file_details(table, row);
-        });
-        return table;
-    }
-
     void show_page(qsizetype index)
     {
         if (index < 0 || index >= pages_->count()) return;
@@ -579,8 +353,8 @@ private:
             page_transition_->start();
         }
         pages_->setCurrentIndex(static_cast<int>(index));
-        for (qsizetype i = 0; i < nav_buttons_.size(); ++i) nav_buttons_[i]->setChecked(i == index);
-        page_title_->setText(nav_buttons_[index]->text());
+        navigation_->setCurrentRow(static_cast<int>(index));
+        page_title_->setText(navigation_->item(static_cast<int>(index))->text());
         if (index == 2) refresh_processes();
         if (index == 3) refresh_quarantine();
         if (index == 4) refresh_intel();
@@ -1063,9 +837,10 @@ private:
             #sidebar { background: #0b141a; border-right: 1px solid #20323a; }
             #brand { color: #9de7da; font-size: 19pt; font-weight: 700; padding-left: 8px; }
             #sideCaption { color: #708790; font-size: 8pt; letter-spacing: 1px; padding-left: 10px; }
-            #navButton { text-align: left; border: 0; border-radius: 9px; padding: 11px 12px; color: #a9bdc3; background: transparent; }
-            #navButton:hover { background: #18272e; color: #e4f0f3; }
-            #navButton:checked { background: #1d383d; color: #a7eee0; font-weight: 600; }
+            #navigation { border: 0; background: transparent; outline: 0; color: #a9bdc3; }
+            #navigation::item { border: 0; border-radius: 9px; padding: 11px 12px; }
+            #navigation::item:hover { background: #18272e; color: #e4f0f3; }
+            #navigation::item:selected { background: #1d383d; color: #a7eee0; font-weight: 600; }
             #pageTitle { font-size: 21pt; font-weight: 600; }
             #statusPill, #statusPillActive, #statusPillAlert { border-radius: 12px; padding: 7px 12px; color: #9de7da; background: #173238; }
             #statusPillActive { color: #b6e4ff; background: #173448; }
@@ -1096,6 +871,7 @@ private:
     QFutureWatcher<ScanSummary>* watcher_{};
     QSystemTrayIcon* tray_icon_{};
     QStackedWidget* pages_{};
+    QListWidget* navigation_{};
     QLabel* page_title_{};
     QLabel* status_pill_{};
     QLabel* hero_title_{};
@@ -1124,7 +900,6 @@ private:
     QLabel* monitor_status_{};
     QLabel* monitor_results_{};
     QTableWidget* monitor_events_{};
-    QVector<QPushButton*> nav_buttons_;
     QStringList monitor_roots_;
     QSet<QString> monitor_pending_;
     QSet<QString> monitor_queued_;
