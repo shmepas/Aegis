@@ -81,6 +81,7 @@ QString human_size(quint64 bytes)
 struct ScanProgressState {
     std::atomic_size_t completed{};
     std::atomic_size_t total{};
+    std::atomic_bool cancel_requested{};
 };
 
 QWidget* card(const QString& title, const QString& body, QWidget* parent = nullptr)
@@ -137,27 +138,23 @@ public:
         connect(scan_progress_timer_, &QTimer::timeout, this, [this] {
             const std::size_t total = scan_progress_state_->total.load(std::memory_order_relaxed);
             if (total == 0) {
-                progress_->setFormat("Подготовка списка файлов…");
+                progress_->setFormat("Обход каталогов…");
                 return;
             }
             const std::size_t completed = std::min(scan_progress_state_->completed.load(std::memory_order_relaxed), total);
-            const int target = static_cast<int>((completed * 950ULL) / total);
+            const int target = static_cast<int>((completed * 900ULL) / total);
             if (target > progress_->value()) {
                 scan_progress_animation_->stop();
                 scan_progress_animation_->setStartValue(progress_->value());
                 scan_progress_animation_->setEndValue(target);
                 scan_progress_animation_->start();
             }
-            QString eta = "Проверка файлов: %p%";
+            QString progress_text = QString("Проверено %1 из %2 найденных файлов · %p%")
+                .arg(completed).arg(total);
             if (completed == total) {
-                eta = yara_available_ ? "Проверка файлов завершена · анализ YARA…" : "Завершение проверки…";
-            } else if (completed > 0 && scan_elapsed_.elapsed() >= 1200) {
-                const qint64 remaining_ms = (scan_elapsed_.elapsed() * static_cast<qint64>(total - completed)) /
-                    static_cast<qint64>(completed);
-                if (remaining_ms < 60000) eta += QString(" · осталось около %1 сек").arg(std::max<qint64>(1, remaining_ms / 1000));
-                else eta += QString(" · осталось около %1 мин").arg(std::max<qint64>(1, remaining_ms / 60000));
+                progress_text = yara_available_ ? "Проверка файлов завершена · анализ YARA…" : "Завершение проверки…";
             }
-            progress_->setFormat(eta);
+            progress_->setFormat(progress_text);
         });
         show_page(0);
         refresh_overview();
@@ -347,11 +344,20 @@ private:
         connect(selected, &QPushButton::clicked, this, [this] { choose_scan(); });
         connect(quick, &QPushButton::clicked, this, [this] { start_quick_scan(); });
         connect(full, &QPushButton::clicked, this, [this] { start_full_scan(); });
+        auto* progress_row = new QHBoxLayout;
         progress_ = new QProgressBar(page);
         progress_->setRange(0, 1000);
         progress_->setValue(0);
         progress_->setFormat("Ожидание запуска");
-        layout->addWidget(progress_);
+        progress_row->addWidget(progress_, 1);
+        scan_cancel_button_ = new QPushButton("Отменить", page);
+        scan_cancel_button_->setEnabled(false);
+        progress_row->addWidget(scan_cancel_button_);
+        layout->addLayout(progress_row);
+        connect(scan_cancel_button_, &QPushButton::clicked, this, [this] {
+            scan_progress_state_->cancel_requested.store(true, std::memory_order_relaxed);
+            scan_cancel_button_->setEnabled(false);
+        });
         scan_summary_ = new QLabel("Результаты появятся после завершения проверки.", page);
         scan_summary_->setObjectName("muted");
         layout->addWidget(scan_summary_);
@@ -680,6 +686,8 @@ private:
         progress_->setFormat("Подготовка списка файлов…");
         scan_progress_state_->completed.store(0, std::memory_order_relaxed);
         scan_progress_state_->total.store(0, std::memory_order_relaxed);
+        scan_progress_state_->cancel_requested.store(false, std::memory_order_relaxed);
+        scan_cancel_button_->setEnabled(true);
         scan_elapsed_.start();
         scan_progress_timer_->start();
         scan_summary_->setText("Aegis считает хеши и анализирует содержимое файлов.");
@@ -700,24 +708,27 @@ private:
                 [progress_state](std::size_t completed, std::size_t total) {
                     progress_state->total.store(total, std::memory_order_relaxed);
                     progress_state->completed.store(completed, std::memory_order_relaxed);
-                }, time_limit);
+                }, time_limit, [progress_state] {
+                    return progress_state->cancel_requested.load(std::memory_order_relaxed);
+                });
         }));
     }
 
     void finish_scan()
     {
         const ScanSummary summary = watcher_->result();
+        scan_cancel_button_->setEnabled(false);
         scan_progress_timer_->stop();
         scan_progress_animation_->stop();
         progress_->setRange(0, 1000);
-        if (summary.time_limit_reached) {
+        if (summary.time_limit_reached || summary.cancelled) {
             const std::size_t total = scan_progress_state_->total.load(std::memory_order_relaxed);
             const std::size_t completed = scan_progress_state_->completed.load(std::memory_order_relaxed);
             progress_->setValue(total == 0 ? 0 : static_cast<int>((std::min(completed, total) * 950ULL) / total));
         } else {
             progress_->setValue(1000);
         }
-        progress_->setFormat(summary.time_limit_reached
+        progress_->setFormat(summary.cancelled ? "Проверка отменена" : summary.time_limit_reached
             ? "Проверка завершена частично" : "Проверка завершена");
         int detections = 0;
         int shown_clean = 0;
@@ -747,6 +758,7 @@ private:
         scan_summary_->setToolTip(error_details.join('\n'));
         if (omitted_rows != 0) summary_text += QString(" · не показано строк: %1").arg(omitted_rows);
         if (summary.time_limit_reached) summary_text += " · проверка завершена частично, обработаны не все файлы";
+        if (summary.cancelled) summary_text += " · остановлена пользователем";
         scan_summary_->setText(summary_text);
         status_pill_->setText(detections == 0 ? "●  Проверка завершена" : "●  Требует внимания");
         status_pill_->setObjectName(detections == 0 ? "statusPill" : "statusPillAlert");
@@ -1094,6 +1106,7 @@ private:
     QWidget* threats_card_{};
     QWidget* base_card_{};
     QProgressBar* progress_{};
+    QPushButton* scan_cancel_button_{};
     QTableWidget* results_{};
     QTableWidget* overview_results_{};
     QTableWidget* process_table_{};

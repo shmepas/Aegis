@@ -79,8 +79,8 @@ int main(int argc, char* argv[])
         std::cerr << "Сканер вернул неверный хеш, размер или совпадение сигнатуры.\n";
         return 1;
     }
-    if (progress_updates.size() != 2 || progress_updates.front() != std::pair<std::size_t, std::size_t>{0, 1} ||
-        progress_updates.back() != std::pair<std::size_t, std::size_t>{1, 1}) {
+    if (progress_updates.size() != 1 ||
+        progress_updates.front() != std::pair<std::size_t, std::size_t>{1, 1}) {
         std::cerr << "Сканер передал неверные значения прогресса.\n";
         return 1;
     }
@@ -90,6 +90,14 @@ int main(int argc, char* argv[])
     if (missing_summary.skipped_count != 1 || missing_summary.errors.size() != 1 ||
         missing_summary.errors.front().message.empty()) {
         std::cerr << "Пропущенный путь должен учитываться и иметь причину.\n";
+        return 1;
+    }
+
+    const auto cancelled_summary = aegis::analysis::file::scan_paths(
+        {fs_path(sample_path)}, signatures, {}, {}, {}, std::chrono::milliseconds::zero(),
+        [] { return true; });
+    if (!cancelled_summary.cancelled || !cancelled_summary.files.empty()) {
+        std::cerr << "Сканер должен остановиться по запросу отмены.\n";
         return 1;
     }
 
