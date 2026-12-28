@@ -27,6 +27,10 @@ if(Qt6_FOUND)
     target_link_libraries(aegis_file_scanner_test PRIVATE aegis_core)
     add_test(NAME aegis_file_scanner_contract COMMAND aegis_file_scanner_test)
 
+    add_executable(aegis_quarantine_store_test tests/response/quarantine_store_test.cpp)
+    target_link_libraries(aegis_quarantine_store_test PRIVATE aegis_core)
+    add_test(NAME aegis_quarantine_store_contract COMMAND aegis_quarantine_store_test)
+
     add_executable(aegis_cli cli/main.cpp)
     target_link_libraries(aegis_cli PRIVATE aegis_core)
 
