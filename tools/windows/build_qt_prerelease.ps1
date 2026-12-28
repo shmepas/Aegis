@@ -1,0 +1,150 @@
+﻿param(
+    [string]$QtRoot = 'C:\Qt\6.12.1\mingw_64',
+    [string]$Version = '0.3.3-preview'
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$cmake = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+$qtBase = Split-Path (Split-Path $QtRoot -Parent) -Parent
+$ninja = Join-Path $qtBase 'Tools\Ninja\ninja.exe'
+$mingw = Join-Path $qtBase 'Tools\mingw1510_64\bin'
+$build = Join-Path $repo 'out\build\qt-mingw-release'
+$release = Join-Path $repo 'release'
+$setupName = "Aegis-Setup-$Version-TEST-VM.exe"
+$setupPath = Join-Path $release $setupName
+
+if (-not (Test-Path -LiteralPath $cmake -PathType Leaf)) { throw "Не найден CMake: $cmake" }
+if (-not (Test-Path -LiteralPath $ninja -PathType Leaf)) { throw "Не найден Ninja: $ninja" }
+if (-not (Test-Path -LiteralPath (Join-Path $QtRoot 'bin\windeployqt.exe') -PathType Leaf)) { throw "Не найден Qt в $QtRoot" }
+if (Test-Path -LiteralPath $setupPath) { throw "Файл уже существует; во избежание перезаписи сборка остановлена: $setupPath" }
+
+$env:PATH = (Join-Path $QtRoot 'bin') + ';' + $mingw + ';' + (Split-Path $ninja -Parent) + ';' + $env:PATH
+$prefix = $QtRoot.Replace('\', '/')
+& $cmake -S $repo -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$prefix"
+if ($LASTEXITCODE -ne 0) { throw 'Конфигурация Release завершилась ошибкой.' }
+& $cmake --build $build --target aegis aegis_uninstall aegis_setup_ui aegis_setup_bootstrap aegis_file_scanner_test aegis_quarantine_store_test aegis_graph_physics_test aegis_install_transaction_test aegis_process_termination_test
+if ($LASTEXITCODE -ne 0) { throw 'Сборка Release завершилась ошибкой.' }
+$ctest = Join-Path (Split-Path $cmake -Parent) 'ctest.exe'
+& $ctest --test-dir $build --output-on-failure
+if ($LASTEXITCODE -ne 0) { throw 'Тесты Release завершились ошибкой.' }
+
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stage = Join-Path $repo "out\qt-installer-stage-$stamp"
+New-Item -ItemType Directory -Path $stage | Out-Null
+$required = @('aegis.exe', 'AegisSetupUi.exe', 'AegisUninstall.exe', 'signatures', 'engine', 'icons', 'assets\installer')
+foreach ($item in $required) {
+    $source = Join-Path $build $item
+    if (-not (Test-Path -LiteralPath $source)) { throw "В Release-сборке отсутствует обязательный компонент: $item" }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $stage $item) -Recurse
+}
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $stage 'LICENSE')
+$licenseFiles = @(
+    @{ Source = (Join-Path $qtBase 'Licenses\LICENSE'); Target = 'licenses\qt\LICENSE' },
+    @{ Source = (Join-Path $qtBase 'Licenses\Copyright.txt'); Target = 'licenses\qt\Copyright.txt' },
+    @{ Source = (Join-Path $mingw '..\licenses\gcc\COPYING.RUNTIME'); Target = 'licenses\mingw\gcc\COPYING.RUNTIME' },
+    @{ Source = (Join-Path $mingw '..\licenses\gcc\COPYING3'); Target = 'licenses\mingw\gcc\COPYING3' },
+    @{ Source = (Join-Path $mingw '..\licenses\winpthreads\COPYING'); Target = 'licenses\mingw\winpthreads\COPYING' },
+    @{ Source = (Join-Path $mingw '..\licenses\mingw-w64\COPYING.MinGW-w64-runtime.txt'); Target = 'licenses\mingw\mingw-w64\COPYING.MinGW-w64-runtime.txt' }
+)
+foreach ($license in $licenseFiles) {
+    if (-not (Test-Path -LiteralPath $license.Source -PathType Leaf)) { throw "Не найден лицензионный файл $($license.Source)" }
+    $target = Join-Path $stage $license.Target
+    New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+    Copy-Item -LiteralPath $license.Source -Destination $target
+}
+Get-ChildItem -LiteralPath $build -File -Filter '*.dll' | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stage $_.Name)
+}
+foreach ($directory in @('platforms', 'imageformats', 'iconengines', 'styles', 'networkinformation', 'tls', 'generic')) {
+    $source = Join-Path $build $directory
+    if (Test-Path -LiteralPath $source -PathType Container) {
+        Copy-Item -LiteralPath $source -Destination (Join-Path $stage $directory) -Recurse
+    }
+}
+Rename-Item -LiteralPath (Join-Path $stage 'aegis.exe') -NewName 'Aegis.exe'
+
+$installedFiles = Get-ChildItem -LiteralPath $stage -File -Recurse | Where-Object { $_.Name -ne 'AegisSetupUi.exe' } | Sort-Object { $_.FullName.Substring($stage.Length + 1).Replace('\', '/') }
+$manifest = Join-Path $stage 'aegis-payload.manifest'
+Set-Content -LiteralPath $manifest -Value 'AEGIS_PACKAGE_MANIFEST_1' -Encoding ascii
+foreach ($file in $installedFiles) {
+    $relative = $file.FullName.Substring($stage.Length + 1).Replace('\', '/')
+    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Add-Content -LiteralPath $manifest -Value "$hash`t$relative" -Encoding ascii
+}
+
+$makecab = Join-Path $env:SystemRoot 'System32\makecab.exe'
+$expand = Join-Path $env:SystemRoot 'System32\expand.exe'
+if (-not (Test-Path -LiteralPath $makecab) -or -not (Test-Path -LiteralPath $expand)) { throw 'Не найдены встроенные средства Windows makecab.exe/expand.exe.' }
+$cab = Join-Path $stage 'AegisPayload.cab'
+$ddf = Join-Path $stage 'AegisPayload.ddf'
+$ddfLines = @(
+    '.OPTION EXPLICIT',
+    '.Set CabinetNameTemplate=AegisPayload.cab',
+    '.Set DiskDirectoryTemplate=.',
+    '.Set Cabinet=ON',
+    '.Set Compress=ON',
+    '.Set CompressionType=MSZIP',
+    '.Set MaxDiskSize=0'
+)
+foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse | Where-Object { $_.FullName -ne $cab -and $_.FullName -ne $ddf }) {
+    $relative = $file.FullName.Substring($stage.Length + 1)
+    $ddfLines += ('"{0}" "{1}"' -f $file.FullName, $relative)
+}
+Set-Content -LiteralPath $ddf -Value $ddfLines -Encoding ascii
+Push-Location $stage
+try { & $makecab /F $ddf *> $null } finally { Pop-Location }
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $cab)) { throw 'Не удалось создать CAB с содержимым установщика.' }
+
+$setupBase = Join-Path $build 'AegisSetup.exe'
+$output = [System.IO.File]::Open($setupPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+try {
+    $input = [System.IO.File]::OpenRead($setupBase)
+    try { $input.CopyTo($output) } finally { $input.Dispose() }
+    $input = [System.IO.File]::OpenRead($cab)
+    try { $input.CopyTo($output) } finally { $input.Dispose() }
+    $writer = [System.IO.BinaryWriter]::new($output, [System.Text.Encoding]::ASCII, $true)
+    $writer.Write([UInt64](Get-Item -LiteralPath $cab).Length)
+    $writer.Write([System.Text.Encoding]::ASCII.GetBytes('AEGISCAB'))
+    $writer.Flush()
+    $writer.Dispose()
+} finally { $output.Dispose() }
+
+$selfTest = Start-Process -FilePath $setupPath -ArgumentList '--verify-package' -Wait -PassThru -NoNewWindow
+if ($selfTest.ExitCode -ne 0) { throw 'Проверка самораспаковки встроенным bootstrap завершилась ошибкой.' }
+
+# Проверяем CAB встроенным распаковщиком, манифест и SHA-256 каждого устанавливаемого файла.
+$verification = Join-Path $stage 'verification'
+New-Item -ItemType Directory -Path $verification | Out-Null
+& $expand -F:* $cab $verification | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Проверочная распаковка CAB завершилась ошибкой.' }
+$verifyManifest = Join-Path $verification 'aegis-payload.manifest'
+foreach ($line in Get-Content -LiteralPath $verifyManifest) {
+    if ($line -eq 'AEGIS_PACKAGE_MANIFEST_1') { continue }
+    $parts = $line -split "`t", 2
+    if ($parts.Count -ne 2) { throw 'Повреждён манифест тестового пакета.' }
+    $filePath = Join-Path $verification $parts[1].Replace('/', '\')
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { throw "В CAB отсутствует файл $($parts[1])" }
+    $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $parts[0]) { throw "SHA-256 не совпал: $($parts[1])" }
+}
+
+New-Item -ItemType Directory -Force -Path $release | Out-Null
+$notes = @"
+# Aegis $Version — предварительная сборка для изолированной VM
+
+Эта неподписанная сборка предназначена только для тестирования в виртуальной машине. Не распространять и не устанавливать на рабочую систему.
+
+Установщик работает от имени текущего пользователя, распаковывает пакет средствами Windows и ставит Aegis в `%LOCALAPPDATA%\Programs\Aegis`. При установке проверяются SHA-256 файлов пакета. Встроенный манифест не является цифровой подписью и не подтверждает издателя.
+
+Ограничения: защитный драйвер не устанавливается; постоянная защита Windows не заявляется; реальное поведение установщика и удаления на чистой Windows и восстановление после внезапного отключения питания требуют ручной проверки в VM. Qt и MinGW runtime включены в пакет. Системные настройки Microsoft Defender не меняются.
+"@
+$notesPath = Join-Path $release "RELEASE-NOTES-$Version-TEST-VM.md"
+Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
+$noticePath = Join-Path $release "TEST-VM-ONLY-$Version.txt"
+Set-Content -LiteralPath $noticePath -Value 'НЕ ПУБЛИКОВАТЬ. Неподписанная предварительная сборка только для изолированной тестовой виртуальной машины.' -Encoding utf8
+$hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -LiteralPath (Join-Path $release "SHA256SUMS-$Version.txt") -Value "$hash *$setupName" -Encoding ascii
+Write-Output "Сборка готова (локально, не опубликована): $setupPath"
+Write-Output "SHA-256: $hash"
+Write-Output "Протокол и предупреждение: $notesPath, $noticePath"

@@ -42,10 +42,23 @@ if(Qt6_FOUND)
         target_link_libraries(aegis_installer_core PRIVATE advapi32)
 
         add_executable(aegis_setup_ui WIN32 installer/qt/setup_ui.cpp)
+        target_sources(aegis_setup_ui PRIVATE installer/windows/as_invoker.rc)
+        set_target_properties(aegis_setup_ui PROPERTIES OUTPUT_NAME "AegisSetupUi")
         target_link_libraries(aegis_setup_ui PRIVATE aegis_installer_core Qt6::Widgets shell32 ole32)
 
         add_executable(aegis_uninstall WIN32 installer/windows/uninstaller.cpp)
+        target_sources(aegis_uninstall PRIVATE installer/windows/as_invoker.rc)
+        set_target_properties(aegis_uninstall PROPERTIES OUTPUT_NAME "AegisUninstall")
         target_link_libraries(aegis_uninstall PRIVATE aegis_installer_core shell32 ole32)
+
+        add_executable(aegis_setup_bootstrap WIN32 installer/windows/bootstrap.cpp installer/windows/bootstrap.rc)
+        target_link_libraries(aegis_setup_bootstrap PRIVATE shell32 ole32)
+        if(MINGW)
+            target_link_options(aegis_setup_bootstrap PRIVATE -static -static-libgcc -static-libstdc++)
+        elseif(MSVC)
+            target_compile_options(aegis_setup_bootstrap PRIVATE $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+        endif()
+        set_target_properties(aegis_setup_bootstrap PROPERTIES OUTPUT_NAME "AegisSetup")
 
         add_executable(aegis_install_transaction_test tests/installer/install_transaction_test.cpp)
         target_link_libraries(aegis_install_transaction_test PRIVATE aegis_installer_core)
@@ -89,6 +102,10 @@ if(Qt6_FOUND)
         add_custom_command(TARGET aegis POST_BUILD
             COMMAND "${AEGIS_WINDEPLOYQT_EXECUTABLE}" --compiler-runtime --no-translations "$<TARGET_FILE:aegis>"
             COMMENT "Копирование Qt DLL и плагинов рядом с Aegis"
+            VERBATIM)
+        add_custom_command(TARGET aegis_setup_ui POST_BUILD
+            COMMAND "${AEGIS_WINDEPLOYQT_EXECUTABLE}" --compiler-runtime --no-translations "$<TARGET_FILE:aegis_setup_ui>"
+            COMMENT "Копирование Qt DLL и плагинов для установщика"
             VERBATIM)
     endif()
 

@@ -67,14 +67,8 @@ bool aegis_running()
     if (Process32FirstW(snapshot, &entry)) {
         do {
             if (_wcsicmp(entry.szExeFile, L"Aegis.exe") == 0) {
-                HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
-                if (process == nullptr) { found = true; break; }
-                std::vector<wchar_t> path(32768);
-                DWORD length = static_cast<DWORD>(path.size());
-                found = !QueryFullProcessImageNameW(process, 0, path.data(), &length) ||
-                    _wcsicmp(path.data(), (install_path() / L"Aegis.exe").c_str()) == 0;
-                CloseHandle(process);
-                if (found) break;
+                found = true;
+                break;
             }
         } while (Process32NextW(snapshot, &entry));
     }
