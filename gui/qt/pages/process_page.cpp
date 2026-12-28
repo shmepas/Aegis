@@ -1,17 +1,21 @@
 #include "gui/qt/pages/page_builders.hpp"
+#include "analysis/process/graph_physics.hpp"
 
 #include <QApplication>
 #include <QComboBox>
 #include <QGraphicsRectItem>
+#include <QGraphicsLineItem>
 #include <QGraphicsScene>
 #include <QGraphicsSimpleTextItem>
 #include <QGraphicsView>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QElapsedTimer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QTimer>
 #include <QSet>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -41,12 +45,16 @@ QColor severity_color(const QString& severity)
 
 class ProcessNode final : public QGraphicsRectItem {
 public:
-    ProcessNode(const ProcessRecord* process, int row, std::function<void(int, bool)> clicked)
-        : QGraphicsRectItem(0, 0, 210, 58), process_(process), row_(row), clicked_(std::move(clicked))
+    ProcessNode(const ProcessRecord* process, int row, std::function<void(int, bool)> clicked,
+                std::function<void(int, bool)> dragging, std::function<void(int, QPointF)> moved)
+        : QGraphicsRectItem(0, 0, 210, 58), process_(process), row_(row), clicked_(std::move(clicked)),
+          dragging_(std::move(dragging)), moved_(std::move(moved))
     {
         setBrush(severity_color(process->severity).darker(340));
         setPen(QPen(severity_color(process->severity), 2));
         setFlag(QGraphicsItem::ItemIsSelectable);
+        setFlag(QGraphicsItem::ItemIsMovable);
+        setFlag(QGraphicsItem::ItemSendsGeometryChanges);
         setToolTip(QStringLiteral("%1\nPID %2\n%3")
             .arg(process->name).arg(process->pid)
             .arg(process->severity));
@@ -62,19 +70,49 @@ public:
 protected:
     void mousePressEvent(QGraphicsSceneMouseEvent* event) override
     {
+        dragging_(row_, true);
         clicked_(row_, false);
         QGraphicsRectItem::mousePressEvent(event);
+    }
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override
+    {
+        QGraphicsRectItem::mouseReleaseEvent(event);
+        dragging_(row_, false);
     }
     void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) override
     {
         clicked_(row_, true);
         QGraphicsRectItem::mouseDoubleClickEvent(event);
     }
+    QVariant itemChange(GraphicsItemChange change, const QVariant& value) override
+    {
+        if (change == QGraphicsItem::ItemPositionHasChanged) moved_(row_, value.toPointF());
+        return QGraphicsRectItem::itemChange(change, value);
+    }
 
 private:
     const ProcessRecord* process_{};
     int row_{};
     std::function<void(int, bool)> clicked_;
+    std::function<void(int, bool)> dragging_;
+    std::function<void(int, QPointF)> moved_;
+};
+
+class ProcessPageWidget final : public QWidget {
+public:
+    using QWidget::QWidget;
+    QTimer* timer{};
+protected:
+    void showEvent(QShowEvent* event) override
+    {
+        QWidget::showEvent(event);
+        if (timer != nullptr) timer->start();
+    }
+    void hideEvent(QHideEvent* event) override
+    {
+        if (timer != nullptr) timer->stop();
+        QWidget::hideEvent(event);
+    }
 };
 
 class ProcessGraphView final : public QGraphicsView {
@@ -101,7 +139,7 @@ protected:
 QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                              std::function<void()> refresh_processes)
 {
-    auto* page = new QWidget(parent);
+    auto* page = new ProcessPageWidget(parent);
     auto* layout = new QVBoxLayout(page);
     auto* intro = new QLabel("Связи показывают родителя процесса. Цвет и подпись оценки берутся из сканера; «нет данных» означает, что файл не удалось проверить.", page);
     intro->setWordWrap(true);
@@ -115,9 +153,11 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     mode->addItems({"Всё дерево процессов", "Ветка выбранного процесса"});
     widgets.refresh = new QPushButton("Обновить", page);
     auto* fit = new QPushButton("Показать всё на экране", page);
+    auto* pause = new QPushButton("Пауза физики", page);
     controls->addWidget(search, 1);
     controls->addWidget(mode);
     controls->addWidget(fit);
+    controls->addWidget(pause);
     controls->addWidget(widgets.refresh);
     layout->addLayout(controls);
 
@@ -146,9 +186,24 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     auto selected = std::make_shared<int>(-1);
     auto expanded = std::make_shared<QSet<QString>>();
     auto redraw = std::make_shared<std::function<void()>>();
+    auto physics = std::make_shared<aegis::analysis::process::GraphPhysics>();
+    auto node_items = std::make_shared<QHash<int, ProcessNode*>>();
+    auto physics_rows = std::make_shared<QVector<int>>();
+    struct EdgeVisual { int parent{}; int child{}; QGraphicsLineItem* item{}; };
+    auto edge_items = std::make_shared<QVector<EdgeVisual>>();
+    auto physics_paused = std::make_shared<bool>(false);
+    auto saved_positions = std::make_shared<QHash<QString, QPointF>>();
+    auto updating_scene = std::make_shared<bool>(false);
+    auto timer = new QTimer(page);
+    timer->setInterval(16);
+    page->timer = timer;
+    auto frame_clock = std::make_shared<QElapsedTimer>();
 
     *redraw = [=] {
         scene->clear();
+        node_items->clear();
+        physics_rows->clear();
+        edge_items->clear();
         if (records->isEmpty()) return;
         std::unordered_map<std::uint32_t, int> by_pid;
         for (int i = 0; i < records->size(); ++i) by_pid[records->at(i).pid] = i;
@@ -214,6 +269,9 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
         const int omitted = std::max(0, static_cast<int>(visible.size()) - 150);
         if (omitted > 0) visible.resize(150);
         std::unordered_map<int, QPointF> positions;
+        std::vector<aegis::analysis::process::GraphPhysicsNode> physics_nodes;
+        std::vector<aegis::analysis::process::GraphPhysicsEdge> physics_edges;
+        QHash<int, int> row_to_physics;
         for (std::size_t i = 0; i < visible.size(); ++i) {
             const int row = visible[i];
             const auto& p = records->at(row);
@@ -230,8 +288,14 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                 }
                 return d;
             }();
-            const QPointF pos(depth * 245.0, static_cast<double>(i) * 78.0);
+            const QString stable_key = process_key(p);
+            const QPointF initial = saved_positions->value(stable_key, QPointF(depth * 245.0, static_cast<double>(i) * 78.0));
+            const QPointF pos = initial;
             positions[row] = pos;
+            const int physics_index = static_cast<int>(physics_nodes.size());
+            row_to_physics.insert(row, physics_index);
+            physics_rows->push_back(row);
+            physics_nodes.push_back({stable_key.toStdString(), {pos.x(), pos.y()}, {}, false});
             auto* node = new ProcessNode(&p, row, [=](int clicked_row, bool double_click) {
                 *selected = clicked_row;
                 const auto& item = records->at(clicked_row);
@@ -251,8 +315,19 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                     else expanded->insert(key);
                     (*redraw)();
                 }
+            }, [=](int dragged_row, bool active) {
+                const int index = row_to_physics.value(dragged_row, -1);
+                if (index >= 0) {
+                    physics->set_pinned(static_cast<std::size_t>(index), active);
+                    if (active && page->isVisible() && !*physics_paused) timer->start();
+                }
+            }, [=](int moved_row, QPointF point) {
+                if (*updating_scene) return;
+                const int index = row_to_physics.value(moved_row, -1);
+                if (index >= 0) physics->set_position(static_cast<std::size_t>(index), {point.x(), point.y()});
             });
             node->setPos(pos);
+            node_items->insert(row, node);
             scene->addItem(node);
             if (!expanded->contains(process_key(p)) && !children[static_cast<std::size_t>(row)].empty()) {
                 int hidden = 0;
@@ -283,14 +358,51 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
             const QPointF to = pair.second + QPointF(0, 29);
             auto* edge = scene->addLine(QLineF(from, to), QPen(QColor("#43616a"), 1.5));
             edge->setZValue(-1);
+            edge_items->push_back({parent, row, edge});
+            physics_edges.push_back({static_cast<std::size_t>(row_to_physics.value(parent)),
+                                     static_cast<std::size_t>(row_to_physics.value(row))});
         }
         if (omitted > 0) {
             auto* omitted_text = scene->addSimpleText(QStringLiteral("Скрыто процессов: %1 (лимит — 150)").arg(omitted));
             omitted_text->setBrush(QColor("#aec2c8"));
             omitted_text->setPos(0, static_cast<double>(visible.size()) * 78.0 + 10);
         }
+        physics->reset(std::move(physics_nodes), std::move(physics_edges));
+        frame_clock->restart();
+        if (page->isVisible() && !*physics_paused) timer->start();
         scene->setSceneRect(scene->itemsBoundingRect().adjusted(-30, -30, 30, 30));
     };
+
+    QObject::connect(timer, &QTimer::timeout, page, [=] {
+        if (*physics_paused || !page->isVisible()) {
+            timer->stop();
+            return;
+        }
+        if (physics->settled()) {
+            timer->stop();
+            return;
+        }
+        const double seconds = std::max(0.001, static_cast<double>(frame_clock->restart()) / 1000.0);
+        physics->step(seconds);
+        *updating_scene = true;
+        for (int i = 0; i < physics_rows->size(); ++i) {
+            const int row = physics_rows->at(i);
+            if (ProcessNode* node = node_items->value(row, nullptr)) {
+                const auto& point = physics->nodes().at(static_cast<std::size_t>(i)).position;
+                node->setPos(point.x, point.y);
+                saved_positions->insert(process_key(records->at(row)), QPointF(point.x, point.y));
+            }
+        }
+        for (const auto& edge : *edge_items) {
+            ProcessNode* parent_node = node_items->value(edge.parent, nullptr);
+            ProcessNode* child_node = node_items->value(edge.child, nullptr);
+            if (parent_node && child_node)
+                edge.item->setLine(QLineF(parent_node->pos() + QPointF(210, 29), child_node->pos() + QPointF(0, 29)));
+        }
+        *updating_scene = false;
+        scene->setSceneRect(scene->itemsBoundingRect().adjusted(-30, -30, 30, 30));
+        if (physics->settled()) timer->stop();
+    });
 
     widgets.display_snapshot = [records, status, redraw](aegis::monitoring::windows::ProcessSnapshot snapshot) {
         *records = std::move(snapshot.processes);
@@ -302,6 +414,12 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     QObject::connect(search, &QLineEdit::textChanged, page, [redraw] { (*redraw)(); });
     QObject::connect(mode, &QComboBox::currentIndexChanged, page, [redraw] { (*redraw)(); });
     QObject::connect(fit, &QPushButton::clicked, graph, [graph, scene] { graph->fitInView(scene->sceneRect(), Qt::KeepAspectRatio); });
+    QObject::connect(pause, &QPushButton::clicked, page, [=] {
+        *physics_paused = !*physics_paused;
+        pause->setText(*physics_paused ? "Продолжить физику" : "Пауза физики");
+        if (*physics_paused) timer->stop();
+        else if (page->isVisible() && !physics->settled()) timer->start();
+    });
     QObject::connect(widgets.refresh, &QPushButton::clicked, page, refresh_processes);
     return page;
 }

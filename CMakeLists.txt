@@ -16,6 +16,7 @@ if(Qt6_FOUND)
     enable_testing()
 
     add_library(aegis_core
+        analysis/process/graph_physics.cpp
         analysis/file/file_scanner.cpp
         detection/signatures/signature_database.cpp
         response/quarantine/quarantine_store.cpp
@@ -30,6 +31,10 @@ if(Qt6_FOUND)
     add_executable(aegis_quarantine_store_test tests/response/quarantine_store_test.cpp)
     target_link_libraries(aegis_quarantine_store_test PRIVATE aegis_core)
     add_test(NAME aegis_quarantine_store_contract COMMAND aegis_quarantine_store_test)
+
+    add_executable(aegis_graph_physics_test tests/analysis/graph_physics_test.cpp)
+    target_link_libraries(aegis_graph_physics_test PRIVATE aegis_core)
+    add_test(NAME aegis_graph_physics_contract COMMAND aegis_graph_physics_test)
 
     add_executable(aegis_cli cli/main.cpp)
     target_link_libraries(aegis_cli PRIVATE aegis_core)
