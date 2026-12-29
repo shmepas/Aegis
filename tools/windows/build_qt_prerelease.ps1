@@ -110,10 +110,10 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $cab)) { throw 'Не у
 $setupBase = Join-Path $build 'AegisSetup.exe'
 $output = [System.IO.File]::Open($setupPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
 try {
-    $input = [System.IO.File]::OpenRead($setupBase)
-    try { $input.CopyTo($output) } finally { $input.Dispose() }
-    $input = [System.IO.File]::OpenRead($cab)
-    try { $input.CopyTo($output) } finally { $input.Dispose() }
+    $inStream = [System.IO.File]::OpenRead($setupBase)
+    try { $inStream.CopyTo($output) } finally { $inStream.Dispose() }
+    $inStream = [System.IO.File]::OpenRead($cab)
+    try { $inStream.CopyTo($output) } finally { $inStream.Dispose() }
     $writer = [System.IO.BinaryWriter]::new($output, [System.Text.Encoding]::ASCII, $true)
     $writer.Write([UInt64](Get-Item -LiteralPath $cab).Length)
     $writer.Write([System.Text.Encoding]::ASCII.GetBytes('AEGISCAB'))
