@@ -7,8 +7,12 @@
 #include <QDir>
 #include <QFile>
 #include <QComboBox>
-#include <QGraphicsRectItem>
-#include <QGraphicsLineItem>
+#include <QGraphicsItem>
+#include <QGraphicsPathItem>
+#include <QGraphicsSceneMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRadialGradient>
 #include <QGraphicsScene>
 #include <QGraphicsSimpleTextItem>
 #include <QGraphicsView>
@@ -28,6 +32,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,60 +55,144 @@ QColor severity_color(const QString& severity)
     return QColor("#73858d");
 }
 
-class ProcessNode final : public QGraphicsRectItem {
+enum class NodeIcon { computer, network, parent, app };
+
+class ProcessNode final : public QGraphicsItem {
 public:
-    ProcessNode(const ProcessRecord* process, int row, std::function<void(int, bool)> clicked,
-                std::function<void(int, bool)> dragging, std::function<void(int, QPointF)> moved)
-        : QGraphicsRectItem(0, 0, 210, 58), process_(process), row_(row), clicked_(std::move(clicked)),
-          dragging_(std::move(dragging)), moved_(std::move(moved))
+    ProcessNode(const QString& title, QColor color, NodeIcon icon, qreal radius, int hidden, int row,
+                std::function<void(int, bool)> clicked, std::function<void(int, bool)> dragging,
+                std::function<void(int, QPointF)> moved)
+        : title_(title), color_(color), icon_(icon), radius_(radius), hidden_(hidden), row_(row),
+          clicked_(std::move(clicked)), dragging_(std::move(dragging)), moved_(std::move(moved))
     {
-        setBrush(severity_color(process->severity).darker(340));
-        setPen(QPen(severity_color(process->severity), 2));
-        setFlag(QGraphicsItem::ItemIsSelectable);
-        setFlag(QGraphicsItem::ItemIsMovable);
-        setFlag(QGraphicsItem::ItemSendsGeometryChanges);
-        setToolTip(QStringLiteral("%1\nPID %2\n%3")
-            .arg(process->name).arg(process->pid)
-            .arg(process->severity));
-        auto* name = new QGraphicsSimpleTextItem(process->name.left(26), this);
-        name->setBrush(QColor("#e5f0f3"));
-        name->setPos(9, 7);
-        auto* status = new QGraphicsSimpleTextItem(QStringLiteral("PID %1 · %2 · сеть %3")
-            .arg(process->pid).arg(process->severity).arg(process->connections.size()), this);
-        status->setBrush(severity_color(process->severity));
-        status->setPos(9, 31);
+        if (row_ >= 0) setFlags(ItemIsSelectable | ItemIsMovable | ItemSendsGeometryChanges);
+        setZValue(row_ < 0 ? 2 : 1);
+    }
+
+    QRectF boundingRect() const override
+    {
+        const qreal glow = radius_ + 16;
+        const qreal half = std::max<qreal>(glow, 66);
+        return QRectF(-half, -glow, half * 2, glow + radius_ + 28);
+    }
+
+    QPainterPath shape() const override
+    {
+        QPainterPath path;
+        path.addEllipse(QPointF(), radius_, radius_);
+        return path;
+    }
+
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*) override
+    {
+        QRadialGradient glow(QPointF(), radius_ + 16);
+        QColor light = color_;
+        light.setAlpha(isSelected() ? 170 : 90);
+        glow.setColorAt((radius_ - 4) / (radius_ + 16), light);
+        light.setAlpha(0);
+        glow.setColorAt(1.0, light);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(glow);
+        painter->drawEllipse(QPointF(), radius_ + 16, radius_ + 16);
+
+        painter->setBrush(color_.darker(520));
+        painter->setPen(QPen(color_, isSelected() ? 3.5 : 2.0));
+        painter->drawEllipse(QPointF(), radius_, radius_);
+        drawIcon(painter);
+
+        QFont font = painter->font();
+        font.setPixelSize(row_ < 0 ? 14 : 12);
+        font.setBold(row_ < 0);
+        painter->setFont(font);
+        painter->setPen(QColor("#e5f0f3"));
+        painter->drawText(QRectF(-64, radius_ + 5, 128, 20), Qt::AlignHCenter | Qt::AlignTop,
+                          QFontMetrics(font).elidedText(title_, Qt::ElideRight, 126));
+
+        if (hidden_ > 0) {
+            const QRectF badge(radius_ * 0.45, -radius_ - 6, 32, 17);
+            painter->setPen(QPen(color_, 1));
+            painter->setBrush(QColor("#10191f"));
+            painter->drawRoundedRect(badge, 8, 8);
+            font.setPixelSize(10);
+            painter->setFont(font);
+            painter->setPen(color_.lighter(140));
+            painter->drawText(badge, Qt::AlignCenter, QStringLiteral("+%1").arg(hidden_));
+        }
     }
 
 protected:
     void mousePressEvent(QGraphicsSceneMouseEvent* event) override
     {
+        QGraphicsItem::mousePressEvent(event);
+        if (row_ < 0) return;
         dragging_(row_, true);
         clicked_(row_, false);
-        QGraphicsRectItem::mousePressEvent(event);
     }
     void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override
     {
-        QGraphicsRectItem::mouseReleaseEvent(event);
-        dragging_(row_, false);
+        QGraphicsItem::mouseReleaseEvent(event);
+        if (row_ >= 0) dragging_(row_, false);
     }
     void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) override
     {
-        clicked_(row_, true);
-        QGraphicsRectItem::mouseDoubleClickEvent(event);
+        event->accept();
+        if (row_ >= 0) clicked_(row_, true);
     }
     QVariant itemChange(GraphicsItemChange change, const QVariant& value) override
     {
-        if (change == QGraphicsItem::ItemPositionHasChanged) moved_(row_, value.toPointF());
-        return QGraphicsRectItem::itemChange(change, value);
+        if (change == ItemPositionHasChanged && row_ >= 0) moved_(row_, value.toPointF());
+        return QGraphicsItem::itemChange(change, value);
     }
 
 private:
-    const ProcessRecord* process_{};
+    void drawIcon(QPainter* painter) const
+    {
+        const qreal s = radius_ * 0.5;
+        painter->setPen(QPen(color_.lighter(135), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(Qt::NoBrush);
+        switch (icon_) {
+        case NodeIcon::network:
+            painter->drawEllipse(QPointF(), s, s);
+            painter->drawEllipse(QPointF(), s * 0.45, s);
+            painter->drawLine(QPointF(-s, 0), QPointF(s, 0));
+            break;
+        case NodeIcon::parent:
+            for (const qreal top : {-s, s * 0.15}) {
+                painter->drawRoundedRect(QRectF(-s, top, s * 2, s * 0.85), 2, 2);
+                painter->drawPoint(QPointF(-s * 0.55, top + s * 0.42));
+            }
+            break;
+        case NodeIcon::app:
+            painter->drawRoundedRect(QRectF(-s, -s * 0.8, s * 2, s * 1.6), 3, 3);
+            painter->drawLine(QPointF(-s, -s * 0.3), QPointF(s, -s * 0.3));
+            break;
+        case NodeIcon::computer:
+            painter->drawRoundedRect(QRectF(-s, -s * 0.85, s * 2, s * 1.35), 3, 3);
+            painter->drawLine(QPointF(0, s * 0.5), QPointF(0, s * 0.85));
+            painter->drawLine(QPointF(-s * 0.55, s * 0.85), QPointF(s * 0.55, s * 0.85));
+            break;
+        }
+    }
+
+    QString title_;
+    QColor color_;
+    NodeIcon icon_;
+    qreal radius_{};
+    int hidden_{};
     int row_{};
     std::function<void(int, bool)> clicked_;
     std::function<void(int, bool)> dragging_;
     std::function<void(int, QPointF)> moved_;
 };
+
+QPainterPath curved_edge(QPointF from, QPointF to)
+{
+    const QPointF delta = to - from;
+    const QPointF control = (from + to) / 2.0 + QPointF(-delta.y(), delta.x()) * 0.08;
+    QPainterPath path(from);
+    path.quadTo(control, to);
+    return path;
+}
 
 class ProcessPageWidget final : public QWidget {
 public:
@@ -127,6 +216,8 @@ public:
     explicit ProcessGraphView(QWidget* parent = nullptr) : QGraphicsView(parent)
     {
         setRenderHint(QPainter::Antialiasing);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setDragMode(QGraphicsView::ScrollHandDrag);
         setViewportUpdateMode(QGraphicsView::BoundingRectViewportUpdate);
         setMinimumHeight(330);
@@ -148,7 +239,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
 {
     auto* page = new ProcessPageWidget(parent);
     auto* layout = new QVBoxLayout(page);
-    auto* intro = new QLabel("Связи показывают родителя процесса. Цвет и подпись оценки берутся из сканера; «нет данных» означает, что файл не удалось проверить.", page);
+    auto* intro = new QLabel("Связи показывают родителя процесса. Бирюзовый: есть сеть, фиолетовый: есть дочерние, синий: остальные. Жёлтый: подозрительно, красный: угроза (по данным сканера). Двойной клик раскрывает ветку.", page);
     intro->setWordWrap(true);
     intro->setObjectName("muted");
     layout->addWidget(intro);
@@ -205,7 +296,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     auto physics = std::make_shared<aegis::analysis::process::GraphPhysics>();
     auto node_items = std::make_shared<QHash<int, ProcessNode*>>();
     auto physics_rows = std::make_shared<QVector<int>>();
-    struct EdgeVisual { int parent{}; int child{}; QGraphicsLineItem* item{}; };
+    struct EdgeVisual { int parent{}; int child{}; QGraphicsPathItem* item{}; };
     auto edge_items = std::make_shared<QVector<EdgeVisual>>();
     auto physics_paused = std::make_shared<bool>(false);
     auto saved_positions = std::make_shared<QHash<QString, QPointF>>();
@@ -214,6 +305,10 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     timer->setInterval(16);
     page->timer = timer;
     auto frame_clock = std::make_shared<QElapsedTimer>();
+    auto selected_key = std::make_shared<QString>();
+    auto need_fit = std::make_shared<bool>(true);
+    // Большое постоянное поле: вид не прыгает, пока узлы движутся.
+    scene->setSceneRect(-4000, -4000, 8000, 8000);
 
     *redraw = [=] {
         scene->clear();
@@ -284,37 +379,83 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
 
         const int omitted = std::max(0, static_cast<int>(visible.size()) - 150);
         if (omitted > 0) visible.resize(150);
-        std::unordered_map<int, QPointF> positions;
+        QHash<int, int> row_to_physics;
         std::vector<aegis::analysis::process::GraphPhysicsNode> physics_nodes;
         std::vector<aegis::analysis::process::GraphPhysicsEdge> physics_edges;
-        QHash<int, int> row_to_physics;
-        for (std::size_t i = 0; i < visible.size(); ++i) {
-            const int row = visible[i];
+
+        // Начальная раскладка лучами от центра, чтобы физике почти не пришлось двигать узлы.
+        std::unordered_set<int> shown(visible.begin(), visible.end());
+        std::unordered_map<int, std::vector<int>> tree;
+        for (const int row : visible) {
+            const int parent = parent_index(row);
+            tree[shown.contains(parent) ? parent : -1].push_back(row);
+        }
+        std::function<int(int)> leaves = [&](int row) {
+            int total = 0;
+            for (const int child : tree[row]) total += leaves(child);
+            return std::max(1, total);
+        };
+        std::unordered_map<int, QPointF> initial_positions;
+        std::function<void(int, double, double, int)> place = [&](int row, double from, double to, int depth) {
+            const double total = leaves(row);
+            double start = from;
+            int index = 0;
+            for (const int child : tree[row]) {
+                const double sweep = (to - from) * leaves(child) / total;
+                const double angle = start + sweep / 2;
+                const double base = std::max(200.0, static_cast<double>(tree[-1].size()) * 15.0);
+                const double radius = base + (depth * 170.0) + (depth == 0 && index % 2 != 0 ? 90.0 : 0.0);
+                initial_positions[child] = QPointF(std::cos(angle), std::sin(angle)) * radius;
+                place(child, start, start + sweep, depth + 1);
+                start += sweep;
+                ++index;
+            }
+        };
+        place(-1, 0.0, 6.283185307179586, 0);
+
+        // Центр графа: этот компьютер. Он всегда закреплён.
+        physics_nodes.push_back({"computer", {0.0, 0.0}, {}, true});
+        physics_rows->push_back(-1);
+        auto* hub = new ProcessNode(QStringLiteral("Этот компьютер"), QColor("#22d3ee"), NodeIcon::computer,
+                                    46, 0, -1, {}, {}, {});
+        node_items->insert(-1, hub);
+        scene->addItem(hub);
+        row_to_physics.insert(-1, 0);
+
+        for (const int row : visible) {
             const auto& p = records->at(row);
-            const int depth = [&] {
-                int d = 0, cursor = row;
-                QSet<int> seen;
-                while (!seen.contains(cursor)) {
-                    seen.insert(cursor);
-                    const int parent = parent_index(cursor);
-                    if (parent < 0) break;
-                    ++d;
-                    cursor = parent;
-                    if (d > 30) break;
-                }
-                return d;
-            }();
             const QString stable_key = process_key(p);
-            const QPointF initial = saved_positions->value(stable_key, QPointF(depth * 245.0, static_cast<double>(i) * 78.0));
-            const QPointF pos = initial;
-            positions[row] = pos;
+            const QPointF pos = saved_positions->value(stable_key, initial_positions[row]);
             const int physics_index = static_cast<int>(physics_nodes.size());
             row_to_physics.insert(row, physics_index);
             physics_rows->push_back(row);
             physics_nodes.push_back({stable_key.toStdString(), {pos.x(), pos.y()}, {}, false});
-            auto* node = new ProcessNode(&p, row, [=](int clicked_row, bool double_click) {
+
+            const bool has_children = !children[static_cast<std::size_t>(row)].empty();
+            int hidden = 0;
+            int highest = 0;
+            if (has_children && !expanded->contains(stable_key)) {
+                std::function<void(int)> count_hidden = [&](int descendant) {
+                    ++hidden;
+                    const QString& value = records->at(descendant).severity;
+                    highest = std::max(highest, value == QStringLiteral("угроза") ? 2 :
+                        (value == QStringLiteral("подозрительно") ? 1 : 0));
+                    for (int child : children[static_cast<std::size_t>(descendant)]) count_hidden(child);
+                };
+                for (int child : children[static_cast<std::size_t>(row)]) count_hidden(child);
+            }
+
+            const NodeIcon icon = !p.connections.isEmpty() ? NodeIcon::network
+                : (has_children ? NodeIcon::parent : NodeIcon::app);
+            QColor color(icon == NodeIcon::network ? "#2dd4cf" : (has_children ? "#a78bfa" : "#60a5fa"));
+            // Опасная оценка самого процесса или скрытых потомков важнее цвета типа.
+            if (p.severity == QStringLiteral("угроза") || highest == 2) color = QColor("#f05d6c");
+            else if (p.severity == QStringLiteral("подозрительно") || highest == 1) color = QColor("#f5b942");
+            auto* node = new ProcessNode(p.name, color, icon, has_children ? 30 : 23, hidden, row,
+                [=](int clicked_row, bool double_click) {
                 *selected = clicked_row;
                 const auto& item = records->at(clicked_row);
+                *selected_key = process_key(item);
                 QString text = QStringLiteral("%1\nPID: %2\nПуть: %3\nSHA-256: %4\nОценка: %5")
                     .arg(item.name).arg(item.pid)
                     .arg(item.path.isEmpty() ? (item.path_error.isEmpty() ? QStringLiteral("нет данных") : item.path_error) : item.path)
@@ -331,50 +472,49 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                     const QString key = process_key(item);
                     if (expanded->contains(key)) expanded->remove(key);
                     else expanded->insert(key);
-                    (*redraw)();
+                    // Отложенно: нельзя удалять узел из его же обработчика мыши.
+                    QTimer::singleShot(0, page, [redraw] { (*redraw)(); });
                 }
             }, [=](int dragged_row, bool active) {
                 const int index = row_to_physics.value(dragged_row, -1);
                 if (index >= 0) {
                     physics->set_pinned(static_cast<std::size_t>(index), active);
-                    if (active && page->isVisible() && !*physics_paused) timer->start();
+                    if (page->isVisible() && !*physics_paused && !timer->isActive()) {
+                        frame_clock->restart();
+                        timer->start();
+                    }
                 }
             }, [=](int moved_row, QPointF point) {
                 if (*updating_scene) return;
                 const int index = row_to_physics.value(moved_row, -1);
-                if (index >= 0) physics->set_position(static_cast<std::size_t>(index), {point.x(), point.y()});
+                if (index < 0) return;
+                physics->set_position(static_cast<std::size_t>(index), {point.x(), point.y()});
+                saved_positions->insert(process_key(records->at(moved_row)), point);
+                for (const auto& edge : *edge_items) {
+                    if (edge.parent != moved_row && edge.child != moved_row) continue;
+                    edge.item->setPath(curved_edge(node_items->value(edge.parent)->pos(), node_items->value(edge.child)->pos()));
+                }
+                if (page->isVisible() && !*physics_paused && !timer->isActive()) {
+                    frame_clock->restart();
+                    timer->start();
+                }
             });
+            node->setToolTip(QStringLiteral("%1\nPID %2\n%3\nСетевых записей: %4")
+                .arg(p.name).arg(p.pid).arg(p.severity).arg(p.connections.size()));
             node->setPos(pos);
+            node->setSelected(stable_key == *selected_key);
             node_items->insert(row, node);
             scene->addItem(node);
-            if (!expanded->contains(process_key(p)) && !children[static_cast<std::size_t>(row)].empty()) {
-                int hidden = 0;
-                int highest = 0;
-                std::function<void(int)> count_hidden = [&](int descendant) {
-                    ++hidden;
-                    const QString& value = records->at(descendant).severity;
-                    const int rank = value == QStringLiteral("угроза") ? 4 :
-                        (value == QStringLiteral("подозрительно") ? 3 :
-                         (value == QStringLiteral("нет находок") ? 2 : 1));
-                    highest = std::max(highest, rank);
-                    for (int child : children[static_cast<std::size_t>(descendant)]) count_hidden(child);
-                };
-                for (int child : children[static_cast<std::size_t>(row)]) count_hidden(child);
-                const QString top = highest == 4 ? QStringLiteral("угроза") :
-                    (highest == 3 ? QStringLiteral("подозрительно") :
-                     (highest == 2 ? QStringLiteral("нет находок") : QStringLiteral("нет данных")));
-                auto* summary = scene->addSimpleText(QStringLiteral("свернуто: %1 · максимум: %2").arg(hidden).arg(top));
-                summary->setBrush(severity_color(top));
-                summary->setPos(pos + QPointF(7, 61));
-            }
         }
-        for (const auto& pair : positions) {
-            const int row = pair.first;
-            const int parent = parent_index(row);
-            if (parent < 0 || !positions.contains(parent)) continue;
-            const QPointF from = positions[parent] + QPointF(210, 29);
-            const QPointF to = pair.second + QPointF(0, 29);
-            auto* edge = scene->addLine(QLineF(from, to), QPen(QColor("#43616a"), 1.5));
+        for (const int row : visible) {
+            int parent = parent_index(row);
+            if (!shown.contains(parent)) parent = -1;
+            const QString& severity = records->at(row).severity;
+            const bool danger = severity == QStringLiteral("угроза") || severity == QStringLiteral("подозрительно");
+            QColor color(parent < 0 ? "#2b7f8c" : "#7563b5");
+            if (danger) color = severity_color(severity);
+            QPen pen(color, 1.6, danger ? Qt::DashLine : Qt::SolidLine);
+            auto* edge = scene->addPath(curved_edge(node_items->value(parent)->pos(), node_items->value(row)->pos()), pen);
             edge->setZValue(-1);
             edge_items->push_back({parent, row, edge});
             physics_edges.push_back({static_cast<std::size_t>(row_to_physics.value(parent)),
@@ -383,12 +523,17 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
         if (omitted > 0) {
             auto* omitted_text = scene->addSimpleText(QStringLiteral("Скрыто процессов: %1 (лимит — 150)").arg(omitted));
             omitted_text->setBrush(QColor("#aec2c8"));
-            omitted_text->setPos(0, static_cast<double>(visible.size()) * 78.0 + 10);
+            omitted_text->setPos(-90, -90);
         }
         physics->reset(std::move(physics_nodes), std::move(physics_edges));
         frame_clock->restart();
         if (page->isVisible() && !*physics_paused) timer->start();
-        scene->setSceneRect(scene->itemsBoundingRect().adjusted(-30, -30, 30, 30));
+        if (*need_fit && page->isVisible()) {
+            *need_fit = false;
+            QTimer::singleShot(0, graph, [graph, scene] {
+                graph->fitInView(scene->itemsBoundingRect().adjusted(-40, -40, 40, 40), Qt::KeepAspectRatio);
+            });
+        }
     };
 
     QObject::connect(timer, &QTimer::timeout, page, [=] {
@@ -408,22 +553,28 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
             if (ProcessNode* node = node_items->value(row, nullptr)) {
                 const auto& point = physics->nodes().at(static_cast<std::size_t>(i)).position;
                 node->setPos(point.x, point.y);
-                saved_positions->insert(process_key(records->at(row)), QPointF(point.x, point.y));
+                if (row >= 0) saved_positions->insert(process_key(records->at(row)), QPointF(point.x, point.y));
             }
         }
         for (const auto& edge : *edge_items) {
             ProcessNode* parent_node = node_items->value(edge.parent, nullptr);
             ProcessNode* child_node = node_items->value(edge.child, nullptr);
             if (parent_node && child_node)
-                edge.item->setLine(QLineF(parent_node->pos() + QPointF(210, 29), child_node->pos() + QPointF(0, 29)));
+                edge.item->setPath(curved_edge(parent_node->pos(), child_node->pos()));
         }
         *updating_scene = false;
-        scene->setSceneRect(scene->itemsBoundingRect().adjusted(-30, -30, 30, 30));
         if (physics->settled()) timer->stop();
     });
 
-    widgets.display_snapshot = [records, status, redraw](aegis::monitoring::windows::ProcessSnapshot snapshot) {
+    widgets.display_snapshot = [records, status, redraw, selected, selected_key, details, terminate_one, terminate_branch](aegis::monitoring::windows::ProcessSnapshot snapshot) {
         *records = std::move(snapshot.processes);
+        // Номера строк меняются между снимками: ищем выбранный процесс заново по PID и времени.
+        *selected = -1;
+        for (int i = 0; i < records->size(); ++i)
+            if (process_key(records->at(i)) == *selected_key) *selected = i;
+        terminate_one->setEnabled(*selected >= 0);
+        terminate_branch->setEnabled(*selected >= 0);
+        if (*selected < 0) details->setText(QStringLiteral("Выберите процесс на графе."));
         status->setText(snapshot.error.isEmpty()
             ? QStringLiteral("Процессов в снимке: %1. Обновление не включает историю изменений файлов или реестра.").arg(records->size())
             : snapshot.error);
@@ -431,7 +582,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     };
     QObject::connect(search, &QLineEdit::textChanged, page, [redraw] { (*redraw)(); });
     QObject::connect(mode, &QComboBox::currentIndexChanged, page, [redraw] { (*redraw)(); });
-    QObject::connect(fit, &QPushButton::clicked, graph, [graph, scene] { graph->fitInView(scene->sceneRect(), Qt::KeepAspectRatio); });
+    QObject::connect(fit, &QPushButton::clicked, graph, [graph, scene] { graph->fitInView(scene->itemsBoundingRect().adjusted(-40, -40, 40, 40), Qt::KeepAspectRatio); });
     QObject::connect(pause, &QPushButton::clicked, page, [=] {
         *physics_paused = !*physics_paused;
         pause->setText(*physics_paused ? "Продолжить физику" : "Пауза физики");
