@@ -20,6 +20,7 @@
 #include <QMessageBox>
 #include <QMainWindow>
 #include <QProcess>
+#include <QPromise>
 #include <QPushButton>
 #include <QStandardPaths>
 #include <QStorageInfo>
@@ -228,12 +229,19 @@ private:
         process_refresh_button_ = processes.refresh;
         process_display_snapshot_ = std::move(processes.display_snapshot);
         process_snapshot_watcher_ = new QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>(this);
+        connect(process_snapshot_watcher_, &QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>::resultReadyAt,
+                this, [this](int index) {
+            if (process_display_snapshot_) process_display_snapshot_(process_snapshot_watcher_->resultAt(index));
+        });
+        connect(process_snapshot_watcher_, &QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>::progressValueChanged,
+                this, [this](int done) {
+            const int total = process_snapshot_watcher_->progressMaximum();
+            if (total > 0) statusBar()->showMessage(QString("Проверка файлов процессов: %1 из %2…").arg(done).arg(total));
+        });
         connect(process_snapshot_watcher_, &QFutureWatcher<aegis::monitoring::windows::ProcessSnapshot>::finished,
                 this, [this] {
             process_refresh_button_->setEnabled(true);
-            if (process_display_snapshot_) process_display_snapshot_(process_snapshot_watcher_->result());
-            statusBar()->showMessage(QString("Снимок процессов обновлён: %1 записей.")
-                .arg(process_snapshot_watcher_->result().processes.size()), 3000);
+            statusBar()->showMessage("Снимок процессов и оценки файлов обновлены.", 3000);
         });
 
         aegis::gui::pages::QuarantineWidgets quarantine;
@@ -780,15 +788,42 @@ private:
         const bool signatures_loaded = signatures_loaded_;
         const QString yara = yara_executable_;
         const QString rules = app_file("engine/rules.yarc");
-        process_snapshot_watcher_->setFuture(QtConcurrent::run([signatures, signatures_loaded, yara, rules] {
+        process_snapshot_watcher_->setFuture(QtConcurrent::run([signatures, signatures_loaded, yara, rules](QPromise<aegis::monitoring::windows::ProcessSnapshot>& promise) {
             auto snapshot = aegis::monitoring::windows::collect_process_snapshot();
-            if (!signatures_loaded) return snapshot;
+            // Граф показываем сразу, оценки добавляются по мере проверки.
+            promise.addResult(snapshot);
+            if (!signatures_loaded) return;
             struct Verdict { QString hash; QString severity; QStringList reasons; };
             QHash<QString, Verdict> verdicts;
-            for (auto& process : snapshot.processes) {
+            const auto apply_verdicts = [&snapshot, &verdicts] {
+                for (auto& process : snapshot.processes) {
+                    const auto it = verdicts.constFind(process.path.toCaseFolded());
+                    if (it == verdicts.cend()) continue;
+                    process.sha256 = it->hash;
+                    process.severity = it->severity;
+                    process.reasons = it->reasons;
+                }
+            };
+            QSet<QString> unique_paths;
+            for (const auto& process : snapshot.processes)
+                if (!process.path.isEmpty()) unique_paths.insert(process.path.toCaseFolded());
+            promise.setProgressRange(0, static_cast<int>(unique_paths.size()));
+            QSet<QString> checked;
+            QElapsedTimer since_update;
+            since_update.start();
+            for (const auto& process : snapshot.processes) {
+                if (promise.isCanceled()) return;
                 if (process.path.isEmpty()) continue;
                 const QString folded = process.path.toCaseFolded();
-                if (verdicts.contains(folded)) continue;
+                if (checked.contains(folded)) continue;
+                // Не перерисовываем граф после каждого файла: достаточно раза в 5 секунд.
+                if (since_update.elapsed() >= 5000) {
+                    apply_verdicts();
+                    promise.addResult(snapshot);
+                    since_update.restart();
+                }
+                promise.setProgressValue(static_cast<int>(checked.size()));
+                checked.insert(folded);
                 const auto result = aegis::analysis::file::scan_path(fs_path(process.path), *signatures,
                     fs_path(yara), fs_path(rules));
                 if (result.files.empty()) continue;
@@ -808,14 +843,8 @@ private:
                 }
                 verdicts.insert(folded, std::move(verdict));
             }
-            for (auto& process : snapshot.processes) {
-                const auto it = verdicts.constFind(process.path.toCaseFolded());
-                if (it == verdicts.cend()) continue;
-                process.sha256 = it->hash;
-                process.severity = it->severity;
-                process.reasons = it->reasons;
-            }
-            return snapshot;
+            apply_verdicts();
+            promise.addResult(snapshot);
         }));
     }
 

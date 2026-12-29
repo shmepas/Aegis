@@ -51,6 +51,13 @@ if(Qt6_FOUND)
         set_target_properties(aegis_uninstall PROPERTIES OUTPUT_NAME "AegisUninstall")
         target_link_libraries(aegis_uninstall PRIVATE aegis_installer_core shell32 ole32)
 
+        if(MINGW)
+            target_link_options(aegis_uninstall PRIVATE -static -static-libgcc -static-libstdc++)
+        elseif(MSVC)
+            target_compile_options(aegis_uninstall PRIVATE $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+        endif()
+
+
         add_executable(aegis_setup_bootstrap WIN32 installer/windows/bootstrap.cpp installer/windows/bootstrap.rc)
         target_link_libraries(aegis_setup_bootstrap PRIVATE shell32 ole32)
         if(MINGW)
