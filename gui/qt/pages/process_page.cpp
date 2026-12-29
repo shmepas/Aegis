@@ -6,6 +6,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QGraphicsItem>
 #include <QGraphicsPathItem>
@@ -101,7 +102,7 @@ public:
         drawIcon(painter);
 
         QFont font = painter->font();
-        font.setPixelSize(row_ < 0 ? 14 : 12);
+        font.setPixelSize(row_ < 0 ? 16 : 14);
         font.setBold(row_ < 0);
         painter->setFont(font);
         painter->setPen(QColor("#e5f0f3"));
@@ -239,7 +240,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
 {
     auto* page = new ProcessPageWidget(parent);
     auto* layout = new QVBoxLayout(page);
-    auto* intro = new QLabel("Связи показывают родителя процесса. Бирюзовый: есть сеть, фиолетовый: есть дочерние, синий: остальные. Жёлтый: подозрительно, красный: угроза (по данным сканера). Двойной клик раскрывает ветку.", page);
+    auto* intro = new QLabel("Связи показывают родителя процесса. Бирюзовый: есть сеть, фиолетовый: есть дочерние, синий: остальные. Жёлтый: подозрительно, красный: угроза (по данным сканера). Пунктир: родитель определён только по PID. ×N: группа одинаковых. Двойной клик раскрывает.", page);
     intro->setWordWrap(true);
     intro->setObjectName("muted");
     layout->addWidget(intro);
@@ -254,6 +255,8 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     auto* pause = new QPushButton("Пауза физики", page);
     controls->addWidget(search, 1);
     controls->addWidget(mode);
+    auto* danger_only = new QCheckBox("Только подозрительные", page);
+    controls->addWidget(danger_only);
     controls->addWidget(fit);
     controls->addWidget(pause);
     controls->addWidget(widgets.refresh);
@@ -307,6 +310,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     auto frame_clock = std::make_shared<QElapsedTimer>();
     auto selected_key = std::make_shared<QString>();
     auto need_fit = std::make_shared<bool>(true);
+    auto first_expand = std::make_shared<bool>(true);
     // Большое постоянное поле: вид не прыгает, пока узлы движутся.
     scene->setSceneRect(-4000, -4000, 8000, 8000);
 
@@ -318,21 +322,35 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
         if (records->isEmpty()) return;
         std::unordered_map<std::uint32_t, int> by_pid;
         for (int i = 0; i < records->size(); ++i) by_pid[records->at(i).pid] = i;
-        const auto parent_index = [&](int row) {
-            const auto parent = by_pid.find(records->at(row).parent_pid);
-            if (parent == by_pid.end() || parent->second == row) return -1;
-            const auto& child_process = records->at(row);
-            const auto& parent_process = records->at(parent->second);
-            if (child_process.creation_time == 0 || parent_process.creation_time == 0 ||
-                parent_process.creation_time > child_process.creation_time) return -1;
-            return parent->second;
-        };
+        std::vector<int> parents(static_cast<std::size_t>(records->size()), -1);
+        for (int row = 0; row < records->size(); ++row) {
+            const auto& child = records->at(row);
+            const auto found = by_pid.find(child.parent_pid);
+            if (child.parent_pid == 0 || found == by_pid.end() || found->second == row) continue;
+            const auto& candidate = records->at(found->second);
+            // Отбрасываем только заведомо повторно выданный PID.
+            if (child.creation_time != 0 && candidate.creation_time > child.creation_time) continue;
+            parents[static_cast<std::size_t>(row)] = found->second;
+        }
+        for (int row = 0; row < records->size(); ++row) {
+            std::unordered_set<int> seen{row};
+            for (int cursor = parents[row]; cursor >= 0; cursor = parents[cursor]) {
+                if (!seen.insert(cursor).second) { parents[row] = -1; break; }
+            }
+        }
+        const auto parent_index = [&](int row) { return parents[static_cast<std::size_t>(row)]; };
         std::vector<std::vector<int>> children(static_cast<std::size_t>(records->size()));
         std::vector<int> roots;
         for (int i = 0; i < records->size(); ++i) {
             const int parent = parent_index(i);
             if (parent < 0) roots.push_back(i);
             else children[static_cast<std::size_t>(parent)].push_back(i);
+        }
+
+        if (*first_expand) {
+            *first_expand = false;
+            for (int i = 0; i < records->size(); ++i)
+                if (!children[static_cast<std::size_t>(i)].empty()) expanded->insert(process_key(records->at(i)));
         }
 
         std::vector<int> visible;
@@ -375,6 +393,44 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                     p.path.toCaseFolded().contains(needle)) matches.push_back(row);
             }
             visible = std::move(matches);
+        }
+
+        const auto rank = [&](int row) {
+            const QString& value = records->at(row).severity;
+            return value == QStringLiteral("угроза") ? 2 : (value == QStringLiteral("подозрительно") ? 1 : 0);
+        };
+        QHash<int, int> group_size;
+        QHash<int, QString> group_of;
+        if (danger_only->isChecked()) {
+            // Опасные процессы вместе со всей цепочкой родителей.
+            std::unordered_set<int> wanted;
+            visible.clear();
+            for (int i = 0; i < records->size(); ++i) {
+                if (rank(i) == 0) continue;
+                for (int cursor = i; cursor >= 0 && wanted.insert(cursor).second; cursor = parent_index(cursor))
+                    visible.push_back(cursor);
+            }
+        } else if (needle.isEmpty()) {
+            // Три и более одинаковых процесса без потомков у одного родителя сворачиваем в один узел.
+            QHash<QString, std::vector<int>> groups;
+            for (const int row : visible) {
+                if (!children[static_cast<std::size_t>(row)].empty()) continue;
+                const int parent = parent_index(row);
+                groups[(parent < 0 ? QStringLiteral("root") : process_key(records->at(parent)))
+                       + u'/' + records->at(row).name.toCaseFolded()].push_back(row);
+            }
+            std::unordered_set<int> folded_rows;
+            for (auto it = groups.cbegin(); it != groups.cend(); ++it) {
+                const auto& members = it.value();
+                if (members.size() < 3) continue;
+                for (const int row : members) group_of.insert(row, it.key());
+                if (expanded->contains(it.key())) continue;
+                const int worst = *std::max_element(members.begin(), members.end(),
+                    [&](int a, int b) { return rank(a) < rank(b); });
+                group_size.insert(worst, static_cast<int>(members.size()));
+                for (const int row : members) if (row != worst) folded_rows.insert(row);
+            }
+            std::erase_if(visible, [&](int row) { return folded_rows.contains(row); });
         }
 
         const int omitted = std::max(0, static_cast<int>(visible.size()) - 150);
@@ -451,7 +507,12 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
             // Опасная оценка самого процесса или скрытых потомков важнее цвета типа.
             if (p.severity == QStringLiteral("угроза") || highest == 2) color = QColor("#f05d6c");
             else if (p.severity == QStringLiteral("подозрительно") || highest == 1) color = QColor("#f5b942");
-            auto* node = new ProcessNode(p.name, color, icon, has_children ? 30 : 23, hidden, row,
+            QString title = p.name;
+            if (group_size.contains(row)) title += QStringLiteral(" ×%1").arg(group_size.value(row));
+            const bool risky = p.severity == QStringLiteral("угроза") || p.severity == QStringLiteral("подозрительно");
+            if (risky) title = QStringLiteral("⚠ ") + title;
+            const QString group_key = group_of.value(row);
+            auto* node = new ProcessNode(title, color, icon, risky ? 40 : (has_children ? 32 : 25), hidden, row,
                 [=](int clicked_row, bool double_click) {
                 *selected = clicked_row;
                 const auto& item = records->at(clicked_row);
@@ -469,7 +530,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                 terminate_one->setEnabled(true);
                 terminate_branch->setEnabled(true);
                 if (double_click) {
-                    const QString key = process_key(item);
+                    const QString key = group_key.isEmpty() ? process_key(item) : group_key;
                     if (expanded->contains(key)) expanded->remove(key);
                     else expanded->insert(key);
                     // Отложенно: нельзя удалять узел из его же обработчика мыши.
@@ -510,10 +571,11 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
             int parent = parent_index(row);
             if (!shown.contains(parent)) parent = -1;
             const QString& severity = records->at(row).severity;
+            const bool unverified = parent >= 0 && (records->at(row).creation_time == 0 || records->at(parent).creation_time == 0);
             const bool danger = severity == QStringLiteral("угроза") || severity == QStringLiteral("подозрительно");
             QColor color(parent < 0 ? "#2b7f8c" : "#7563b5");
             if (danger) color = severity_color(severity);
-            QPen pen(color, 1.6, danger ? Qt::DashLine : Qt::SolidLine);
+            QPen pen(color, danger ? 3.0 : 1.8, unverified ? Qt::DashLine : Qt::SolidLine);
             auto* edge = scene->addPath(curved_edge(node_items->value(parent)->pos(), node_items->value(row)->pos()), pen);
             edge->setZValue(-1);
             edge_items->push_back({parent, row, edge});
@@ -532,6 +594,11 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
             *need_fit = false;
             QTimer::singleShot(0, graph, [graph, scene] {
                 graph->fitInView(scene->itemsBoundingRect().adjusted(-40, -40, 40, 40), Qt::KeepAspectRatio);
+                if (graph->transform().m11() < 0.7) {
+                    graph->resetTransform();
+                    graph->scale(0.7, 0.7);
+                    graph->centerOn(scene->itemsBoundingRect().center());
+                }
             });
         }
     };
@@ -582,6 +649,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     };
     QObject::connect(search, &QLineEdit::textChanged, page, [redraw] { (*redraw)(); });
     QObject::connect(mode, &QComboBox::currentIndexChanged, page, [redraw] { (*redraw)(); });
+    QObject::connect(danger_only, &QCheckBox::toggled, page, [redraw, need_fit] { *need_fit = true; (*redraw)(); });
     QObject::connect(fit, &QPushButton::clicked, graph, [graph, scene] { graph->fitInView(scene->itemsBoundingRect().adjusted(-40, -40, 40, 40), Qt::KeepAspectRatio); });
     QObject::connect(pause, &QPushButton::clicked, page, [=] {
         *physics_paused = !*physics_paused;
@@ -592,7 +660,6 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
     QObject::connect(widgets.refresh, &QPushButton::clicked, page, refresh_processes);
     const auto terminate_action = [=](bool include_children) {
         if (*selected < 0 || *selected >= records->size()) return;
-        const auto& chosen = records->at(*selected);
         std::vector<int> targets{*selected};
         if (include_children) {
             for (qsizetype cursor = 0; cursor < static_cast<qsizetype>(targets.size()); ++cursor) {
@@ -610,9 +677,11 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
                 return records->at(left).creation_time > records->at(right).creation_time;
             });
         }
+        // Копии: пока открыт диалог, может прийти обновление и номера строк изменятся.
+        std::vector<ProcessRecord> confirmed;
+        for (int row : targets) confirmed.push_back(records->at(row));
         QStringList list;
-        for (int row : targets) {
-            const auto& process = records->at(row);
+        for (const auto& process : confirmed) {
             list.push_back(QStringLiteral("%1 — PID %2\n%3")
                 .arg(process.name).arg(process.pid)
                 .arg(process.path.isEmpty() ? QStringLiteral("путь недоступен") : process.path));
@@ -626,8 +695,7 @@ QWidget* create_process_page(QWidget* parent, ProcessWidgets& widgets,
         if (confirm.exec() != QMessageBox::Yes) return;
 
         QStringList failures;
-        for (int row : targets) {
-            const auto& process = records->at(row);
+        for (const auto& process : confirmed) {
             const auto result = aegis::monitoring::windows::terminate_process(process.pid, process.creation_time);
             const QString log_dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
             bool logged = QDir().mkpath(log_dir);

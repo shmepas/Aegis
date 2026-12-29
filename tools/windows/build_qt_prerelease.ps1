@@ -129,7 +129,7 @@ $innoCompiler = $innoCandidates | Where-Object { Test-Path -LiteralPath $_ -Path
 if (-not $innoCompiler) { throw 'Не найден Inno Setup 6 или 7; парный Inno-установщик не собран.' }
 $innoScript = Join-Path $repo 'installer\windows\Aegis.iss'
 $versionDefine = "--define=AppVersion=$Version"
-$stageDefine = '--define=AppStageDir="' + $innoStage + '"'
+$stageDefine = "--define=AppStageDir=$innoStage"
 & $innoCompiler $versionDefine $stageDefine $innoScript
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $innoPath -PathType Leaf)) { throw 'Сборка Inno-установщика завершилась ошибкой.' }
 

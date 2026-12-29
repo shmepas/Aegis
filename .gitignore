@@ -9,3 +9,5 @@
 *.ilk
 *.idb
 /platform/linux/aegis-fanotify-guard
+
+monitoring/windows/minifilter/AegisFilter/
