@@ -4,17 +4,14 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
-#include <QSet>
 #include <QString>
 #include <QFileInfo>
-#include <QDirIterator>
 
 #include <array>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <iterator>
-#include <limits>
 #include <system_error>
 
 namespace aegis::analysis::file {
@@ -39,6 +36,14 @@ void add_error(ScanSummary& summary,
                const std::string& message)
 {
     summary.errors.push_back(ScanError{path, message});
+}
+
+void add_skipped(ScanSummary& summary,
+                 const std::filesystem::path& path,
+                 const std::string& message)
+{
+    ++summary.skipped_count;
+    add_error(summary, path, message);
 }
 
 void add_indicator(ScannedFile& file, const QByteArray& sample,
@@ -110,11 +115,12 @@ void calculate_heuristics(ScannedFile& file, const std::array<std::uint64_t, 256
 bool scan_file(const std::filesystem::path& path,
                const detection::SignatureDatabase& signatures,
                ScanSummary& summary,
-               const std::chrono::steady_clock::time_point* deadline)
+               const std::chrono::steady_clock::time_point* deadline,
+               const ScanCancellation& cancellation)
 {
     QFile input(path_text(path));
     if (!input.open(QIODevice::ReadOnly)) {
-        add_error(summary, path, input.errorString().toStdString());
+        add_skipped(summary, path, input.errorString().toStdString());
         return true;
     }
 
@@ -124,10 +130,11 @@ bool scan_file(const std::filesystem::path& path,
     QByteArray sample;
     constexpr qsizetype sample_limit = 2 * 1024 * 1024;
     while (!input.atEnd()) {
+        if (cancellation && cancellation()) return false;
         if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) return false;
         const QByteArray block = input.read(1024 * 1024);
         if (block.isEmpty() && input.error() != QFileDevice::NoError) {
-            add_error(summary, path, input.errorString().toStdString());
+            add_skipped(summary, path, input.errorString().toStdString());
             return true;
         }
         hasher.addData(block);
@@ -139,7 +146,7 @@ bool scan_file(const std::filesystem::path& path,
     }
 
     if (input.error() != QFileDevice::NoError) {
-        add_error(summary, path, input.errorString().toStdString());
+        add_skipped(summary, path, input.errorString().toStdString());
         return true;
     }
 
@@ -160,7 +167,8 @@ void scan_yara(ScanSummary& summary,
                const std::filesystem::path& executable,
                const std::filesystem::path& rules,
                const std::filesystem::path& root,
-               const std::chrono::steady_clock::time_point* deadline)
+               const std::chrono::steady_clock::time_point* deadline,
+               const ScanCancellation& cancellation)
 {
     if (summary.files.empty() || executable.empty() || rules.empty()) {
         return;
@@ -181,17 +189,19 @@ void scan_yara(ScanSummary& summary,
         process.waitForFinished();
         return;
     }
-    int wait_ms = -1;
-    if (deadline != nullptr) {
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            *deadline - std::chrono::steady_clock::now()).count();
-        wait_ms = static_cast<int>(std::clamp<std::int64_t>(remaining, 0, std::numeric_limits<int>::max()));
-    }
-    if (!process.waitForFinished(wait_ms)) {
-        process.kill();
-        process.waitForFinished();
-        if (deadline != nullptr) summary.time_limit_reached = true;
-        return;
+    while (!process.waitForFinished(50)) {
+        if (cancellation && cancellation()) {
+            process.kill();
+            process.waitForFinished();
+            summary.cancelled = true;
+            return;
+        }
+        if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
+            process.kill();
+            process.waitForFinished();
+            summary.time_limit_reached = true;
+            return;
+        }
     }
 
     const QByteArray output = process.readAllStandardOutput();
@@ -233,77 +243,96 @@ ScanSummary scan_paths(const std::vector<std::filesystem::path>& roots,
                        const std::filesystem::path& yara_executable,
                        const std::filesystem::path& yara_rules,
                        ScanProgress progress,
-                       std::chrono::milliseconds time_limit)
+                       std::chrono::milliseconds time_limit,
+                       ScanCancellation cancellation)
 {
     ScanSummary combined;
-    QSet<QString> seen_paths;
     const bool has_deadline = time_limit > std::chrono::milliseconds::zero();
     const auto deadline_value = std::chrono::steady_clock::now() + time_limit;
     const auto* deadline = has_deadline ? &deadline_value : nullptr;
-    std::vector<std::filesystem::path> files;
-    for (const auto& root : roots) {
+    std::size_t discovered = 0;
+    std::size_t completed = 0;
+    const auto stopped = [&] {
+        if (cancellation && cancellation()) {
+            combined.cancelled = true;
+            return true;
+        }
         if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
             combined.time_limit_reached = true;
-            break;
+            return true;
         }
+        return false;
+    };
+    for (const auto& root : roots) {
+        if (stopped()) break;
         const QString root_text = path_text(root);
         const QFileInfo root_info(root_text);
-        auto add_file = [&](const std::filesystem::path& path) {
-            const QString key = QDir::cleanPath(path_text(path)).toCaseFolded();
-            if (seen_paths.contains(key)) return;
-            seen_paths.insert(key);
-            files.push_back(path);
+        auto scan_one = [&](const std::filesystem::path& path) {
+            ++discovered;
+            const bool scanned = scan_file(path, signatures, combined, deadline, cancellation);
+            if (!scanned) {
+                if (cancellation && cancellation()) combined.cancelled = true;
+                else combined.time_limit_reached = true;
+                return;
+            }
+            ++completed;
+            if (progress) progress(completed, discovered);
         };
         if (!root_info.exists()) {
-            add_error(combined, root, "Путь не найден или недоступен.");
+            add_skipped(combined, root, "Путь не найден или недоступен.");
             continue;
         }
         if (root_info.isFile()) {
-            add_file(root);
+            scan_one(root);
+            if (combined.cancelled || combined.time_limit_reached) break;
             continue;
         }
         if (!root_info.isDir()) {
-            add_error(combined, root, "Путь не указывает на обычный файл или каталог.");
+            add_skipped(combined, root, "Путь не указывает на обычный файл или каталог.");
             continue;
         }
 
-        QDirIterator iterator(root_text,
-            QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot | QDir::NoSymLinks,
-            QDirIterator::Subdirectories);
-        while (iterator.hasNext()) {
-            if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
-                combined.time_limit_reached = true;
-                break;
+        std::vector<std::filesystem::path> directories{root};
+        while (!directories.empty()) {
+            if (stopped()) break;
+            const auto directory = std::move(directories.back());
+            directories.pop_back();
+            std::error_code ec;
+            std::filesystem::directory_iterator iterator(directory, ec);
+            if (ec) {
+                add_skipped(combined, directory, ec.message());
+                continue;
             }
-            const QString entry = iterator.next();
-            const QFileInfo entry_info = iterator.fileInfo();
-            if (entry_info.isFile() && !entry_info.isSymLink()) add_file(fs_path(entry));
+            const std::filesystem::directory_iterator end;
+            while (iterator != end) {
+                if (stopped()) break;
+                const auto entry_path = iterator->path();
+                const auto status = iterator->symlink_status(ec);
+                if (ec) {
+                    add_skipped(combined, entry_path, ec.message());
+                    ec.clear();
+                } else if (std::filesystem::is_regular_file(status)) {
+                    scan_one(entry_path);
+                    if (combined.cancelled || combined.time_limit_reached) break;
+                } else if (std::filesystem::is_directory(status)) {
+                    directories.push_back(entry_path);
+                }
+                iterator.increment(ec);
+                if (ec) {
+                    add_skipped(combined, directory, ec.message());
+                    break;
+                }
+            }
+            if (combined.cancelled || combined.time_limit_reached) break;
         }
-        if (combined.time_limit_reached) break;
+        if (combined.cancelled || combined.time_limit_reached) break;
     }
 
-    if (progress) progress(0, files.size());
-    std::size_t completed = 0;
-    for (const auto& path : files) {
-        if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
-            combined.time_limit_reached = true;
-            break;
-        }
-        if (!scan_file(path, signatures, combined, deadline)) {
-            combined.time_limit_reached = true;
-            break;
-        }
-        ++completed;
-        if (progress) progress(completed, files.size());
-    }
-    if (completed == files.size()) {
+    if (!combined.cancelled && !combined.time_limit_reached) {
         for (const auto& root : roots) {
-            if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
-                combined.time_limit_reached = true;
-                break;
-            }
-            scan_yara(combined, yara_executable, yara_rules, root, deadline);
-            if (combined.time_limit_reached) break;
+            if (stopped()) break;
+            scan_yara(combined, yara_executable, yara_rules, root, deadline, cancellation);
+            if (combined.cancelled || combined.time_limit_reached) break;
         }
     }
     return combined;

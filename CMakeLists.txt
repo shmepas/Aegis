@@ -13,30 +13,106 @@ if(CMAKE_CXX_COMPILER)
 endif()
 
 if(Qt6_FOUND)
+    enable_testing()
+
     add_library(aegis_core
+        analysis/process/graph_physics.cpp
         analysis/file/file_scanner.cpp
+        monitoring/windows/process/process_termination.cpp
         detection/signatures/signature_database.cpp
         response/quarantine/quarantine_store.cpp
     )
     target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(aegis_core PUBLIC Qt6::Core)
 
+    add_executable(aegis_file_scanner_test tests/analysis/file_scanner_test.cpp)
+    target_link_libraries(aegis_file_scanner_test PRIVATE aegis_core)
+    add_test(NAME aegis_file_scanner_contract COMMAND aegis_file_scanner_test)
+
+    add_executable(aegis_quarantine_store_test tests/response/quarantine_store_test.cpp)
+    target_link_libraries(aegis_quarantine_store_test PRIVATE aegis_core)
+    add_test(NAME aegis_quarantine_store_contract COMMAND aegis_quarantine_store_test)
+
+    add_executable(aegis_graph_physics_test tests/analysis/graph_physics_test.cpp)
+    target_link_libraries(aegis_graph_physics_test PRIVATE aegis_core)
+    add_test(NAME aegis_graph_physics_contract COMMAND aegis_graph_physics_test)
+    if(WIN32)
+        add_library(aegis_installer_core installer/core/install_transaction.cpp)
+        target_include_directories(aegis_installer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(aegis_installer_core PRIVATE advapi32)
+
+        add_executable(aegis_setup_ui WIN32 installer/qt/setup_ui.cpp)
+        target_sources(aegis_setup_ui PRIVATE installer/windows/as_invoker.rc)
+        set_target_properties(aegis_setup_ui PROPERTIES OUTPUT_NAME "AegisSetupUi")
+        target_link_libraries(aegis_setup_ui PRIVATE aegis_installer_core Qt6::Widgets shell32 ole32)
+
+        add_executable(aegis_uninstall WIN32 installer/windows/uninstaller.cpp)
+        target_sources(aegis_uninstall PRIVATE installer/windows/as_invoker.rc)
+        set_target_properties(aegis_uninstall PROPERTIES OUTPUT_NAME "AegisUninstall")
+        target_link_libraries(aegis_uninstall PRIVATE aegis_installer_core shell32 ole32)
+
+        add_executable(aegis_setup_bootstrap WIN32 installer/windows/bootstrap.cpp installer/windows/bootstrap.rc)
+        target_link_libraries(aegis_setup_bootstrap PRIVATE shell32 ole32)
+        if(MINGW)
+            target_link_options(aegis_setup_bootstrap PRIVATE -static -static-libgcc -static-libstdc++)
+        elseif(MSVC)
+            target_compile_options(aegis_setup_bootstrap PRIVATE $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+        endif()
+        set_target_properties(aegis_setup_bootstrap PROPERTIES OUTPUT_NAME "AegisSetup")
+
+        add_executable(aegis_install_transaction_test tests/installer/install_transaction_test.cpp)
+        target_link_libraries(aegis_install_transaction_test PRIVATE aegis_installer_core)
+        add_test(NAME aegis_install_transaction_contract COMMAND aegis_install_transaction_test)
+
+        add_executable(aegis_process_termination_test tests/monitoring/process_termination_test.cpp)
+        target_link_libraries(aegis_process_termination_test PRIVATE aegis_core)
+        add_test(NAME aegis_process_termination_contract COMMAND aegis_process_termination_test)
+    endif()
+
     add_executable(aegis_cli cli/main.cpp)
     target_link_libraries(aegis_cli PRIVATE aegis_core)
 
     if(WIN32)
-        qt_add_executable(aegis WIN32 gui/qt/main.cpp)
+        qt_add_executable(aegis WIN32 gui/qt/main.cpp gui/qt/main_window.cpp
+            gui/qt/pages/overview_page.cpp
+            gui/qt/pages/scan_page.cpp
+            gui/qt/pages/process_page.cpp
+            gui/qt/pages/quarantine_page.cpp
+            gui/qt/pages/intel_page.cpp
+            gui/qt/pages/monitor_page.cpp
+            gui/qt/pages/settings_page.cpp
+            monitoring/windows/process/process_snapshot.cpp)
     else()
-        qt_add_executable(aegis gui/qt/main.cpp)
+        qt_add_executable(aegis gui/qt/main.cpp gui/qt/main_window.cpp
+            gui/qt/pages/overview_page.cpp
+            gui/qt/pages/scan_page.cpp
+            gui/qt/pages/process_page.cpp
+            gui/qt/pages/quarantine_page.cpp
+            gui/qt/pages/intel_page.cpp
+            gui/qt/pages/monitor_page.cpp
+            gui/qt/pages/settings_page.cpp
+            monitoring/windows/process/process_snapshot.cpp)
     endif()
     target_link_libraries(aegis PRIVATE aegis_core Qt6::Widgets Qt6::Concurrent)
     if(WIN32)
+        target_link_libraries(aegis PRIVATE iphlpapi ws2_32)
         target_sources(aegis PRIVATE gui/qt/aegis.rc)
+        find_program(AEGIS_WINDEPLOYQT_EXECUTABLE NAMES windeployqt.exe
+            HINTS "${Qt6_DIR}/../../../bin" REQUIRED)
+        add_custom_command(TARGET aegis POST_BUILD
+            COMMAND "${AEGIS_WINDEPLOYQT_EXECUTABLE}" --compiler-runtime --no-translations "$<TARGET_FILE:aegis>"
+            COMMENT "Копирование Qt DLL и плагинов рядом с Aegis"
+            VERBATIM)
+        add_custom_command(TARGET aegis_setup_ui POST_BUILD
+            COMMAND "${AEGIS_WINDEPLOYQT_EXECUTABLE}" --compiler-runtime --no-translations "$<TARGET_FILE:aegis_setup_ui>"
+            COMMENT "Копирование Qt DLL и плагинов для установщика"
+            VERBATIM)
     endif()
 
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/signatures)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/engine)
     file(COPY assets/icons DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+    file(COPY assets/installer DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/assets)
     configure_file(detection/signatures/sha256.txt
         ${CMAKE_CURRENT_BINARY_DIR}/signatures/sha256.txt COPYONLY)
     configure_file(detection/signatures/THREAT-SIGNATURES-NOTICE.md

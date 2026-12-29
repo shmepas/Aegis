@@ -33,10 +33,13 @@ struct ScanSummary {
     std::vector<ScannedFile> files;
     std::vector<ScanError> errors;
     std::uintmax_t total_bytes{};
+    std::size_t skipped_count{};
     bool time_limit_reached{};
+    bool cancelled{};
 };
 
 using ScanProgress = std::function<void(std::size_t completed, std::size_t total)>;
+using ScanCancellation = std::function<bool()>;
 
 ScanSummary scan_path(const std::filesystem::path& root,
                       const detection::SignatureDatabase& signatures,
@@ -48,6 +51,7 @@ ScanSummary scan_paths(const std::vector<std::filesystem::path>& roots,
                        const std::filesystem::path& yara_executable = {},
                        const std::filesystem::path& yara_rules = {},
                        ScanProgress progress = {},
-                       std::chrono::milliseconds time_limit = std::chrono::milliseconds::zero());
+                       std::chrono::milliseconds time_limit = std::chrono::milliseconds::zero(),
+                       ScanCancellation cancellation = {});
 
 } // namespace aegis::analysis::file
