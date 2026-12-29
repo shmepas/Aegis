@@ -31,7 +31,7 @@ SetupLogging=yes
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки:"
 
 [Files]
-Source: {#AppStageDir}\*; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Aegis"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icons\aegis.ico"
