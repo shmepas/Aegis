@@ -159,7 +159,6 @@ namespace aegis::installer {
     {
         std::ifstream input(path, std::ios::binary);
         std::string line;
-        // Читает строку и убирает '\r', чтобы принимать и CRLF, и LF.
         const auto read_line = [&input, &line]() {
             if (!std::getline(input, line)) return false;
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -283,12 +282,17 @@ namespace aegis::installer {
         }
         std::vector<InstallFile> files;
         if (!read_manifest(install_root / manifest_name, files, error)) return false;
+
         const auto canonical_root = std::filesystem::canonical(install_root);
         for (const auto& file : files) {
             const auto path = install_root / std::filesystem::u8path(file.relative_path);
             const auto relative = std::filesystem::u8path(file.relative_path);
+            const DWORD file_attrs = GetFileAttributesW(path.c_str());
+            if (file_attrs == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
             if (!path_has_no_reparse_components(install_root, relative) || !file_is_regular_and_not_reparse(path)) {
-                error = "Файл из списка отсутствует, изменён на ссылку или имеет неверный тип: " + file.relative_path;
+                error = "Файл из списка изменён на ссылку или имеет неверный тип: " + file.relative_path;
                 return false;
             }
             const auto parent = std::filesystem::canonical(path.parent_path());
@@ -298,14 +302,19 @@ namespace aegis::installer {
                 return false;
             }
         }
+
         std::error_code ec;
         for (auto it = files.rbegin(); it != files.rend(); ++it) {
             const auto path = install_root / std::filesystem::u8path(it->relative_path);
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
             if (!std::filesystem::remove(path, ec) || ec) {
                 error = "Не удалось удалить файл из списка: " + it->relative_path;
                 return false;
             }
         }
+
         std::filesystem::remove(install_root / manifest_name, ec);
         if (ec) { error = "Не удалось удалить манифест установки."; return false; }
 
